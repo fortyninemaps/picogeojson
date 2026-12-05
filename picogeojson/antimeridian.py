@@ -14,7 +14,7 @@ def _split(pt0, pt1):
     # compute offset from antimeridian
     dx0 = float(abs((pt0[0] + 360) % 360 - 180))
     dx1 = float(abs((pt1[0] + 360) % 360 - 180))
-    return round((dx0*pt0[1] + dx1*pt1[1])/(dx0+dx1), 8)
+    return round((dx1 * pt0[1] + dx0 * pt1[1]) / (dx0 + dx1), 8)
 
 def _split_coordinate_string(coordinates):
     parts = []

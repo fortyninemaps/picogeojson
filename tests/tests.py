@@ -395,13 +395,17 @@ class AntimerdianTests(unittest.TestCase):
         return
 
     def test_linestring_split(self):
-        res = pico.antimeridian.antimeridian_cut(
-                pico.LineString([(172, 34), (178, 36), (-179, 37), (-177, 39)])
-                )
-        self.assertTrue(isinstance(res, pico.MultiLineString))
-        self.assertEqual(len(res.coordinates), 2)
-        self.assertEqual(res.coordinates[0][-1], (180, 36.33333333))
-        self.assertEqual(res.coordinates[1][0], (-179.99999999, 36.33333333))
+        coords = [(172, 34), (178, 36), (-179, 37), (-177, 39)]
+        # The dateline is two thirds of the way from (178, 36) to (-179, 37).
+        east = (180, 36.66666667)
+        west = (-179.99999999, 36.66666667)
+        for path, end, start in [(coords, east, west), (coords[::-1], west, east)]:
+            with self.subTest(path=path):
+                res = pico.antimeridian.antimeridian_cut(pico.LineString(path))
+                self.assertIsInstance(res, pico.MultiLineString)
+                self.assertEqual(len(res.coordinates), 2)
+                self.assertEqual(res.coordinates[0][-1], end)
+                self.assertEqual(res.coordinates[1][0], start)
 
     def test_polygon_split(self):
         res = pico.antimeridian.antimeridian_cut(
