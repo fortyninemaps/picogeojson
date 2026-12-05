@@ -145,14 +145,15 @@ def tostring(geom, **kw) -> str:
 def tofile(geom, f, **kw) -> None:
     """ Serialize *geom* to a file.
     {} """
+    data = tostring(geom, **kw)
     if hasattr(f, "write"):
-        f.write(tostring(geom, **kw))
+        f.write(data)
     elif hasattr(f, "open"):
         with f.open("w") as fobj:
-            fobj.write(tostring(geom, **kw))
+            fobj.write(data)
     else:
         with open(f, "w") as fobj:
-            fobj.write(tostring(geom, **kw))
+            fobj.write(data)
 
 def fixed_precision(A, prec=6):
     """ Recursively convert nested iterables or coordinates to nested lists at

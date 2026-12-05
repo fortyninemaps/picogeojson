@@ -3,6 +3,7 @@ import io
 import os
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 
 try:
     import pathlib
@@ -188,6 +189,18 @@ class SerializerTests(unittest.TestCase):
         f.close()
         self.assertEqual(tuple(pt.coordinates), tuple(pt2.coordinates))
         self.assertEqual(pt.crs, pt2.crs)
+
+    def test_tofile_preserves_existing_file_on_serialisation_error(self):
+        feature = pico.Feature(pico.Point((1, 2)), {"value": object()})
+        original = b'{"type":"Point","coordinates":[3,4]}'
+        with TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "point.json"
+            for destination in (path, str(path)):
+                with self.subTest(destination=destination):
+                    path.write_bytes(original)
+                    with self.assertRaises(TypeError):
+                        pico.tofile(feature, destination)
+                    self.assertEqual(path.read_bytes(), original)
 
     def test_todict(self):
         geom = pico.Feature(pico.Polygon([[(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]]),
