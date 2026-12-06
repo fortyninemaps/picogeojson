@@ -15,7 +15,8 @@ serializer_args = """
     antimeridian_cutting : bool
         Indicates whether geometries spanning the dateline should be split,
         possibly changing type in the process (e.g. LineString to
-        MultiLineString) (default True).
+        MultiLineString) (default True). A polygon that winds around a pole or
+        has an ambiguous cut raises ValueError when cutting is enabled.
 
     write_bbox : bool
         Attempt to write a `bbox` member (default True).

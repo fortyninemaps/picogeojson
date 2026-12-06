@@ -397,6 +397,21 @@ class SerializerTests(unittest.TestCase):
 
 class AntimerdianTests(unittest.TestCase):
 
+    def assert_polygon_parts(self, result, expected):
+        def canonical(ring):
+            points = [tuple(p) for p in ring[:-1]]
+            self.assertEqual(tuple(ring[0]), tuple(ring[-1]))
+            self.assertEqual(len(points), len(set(p[:2] for p in points)))
+            start = points.index(min(points))
+            return tuple(points[start:] + points[:start])
+
+        def canonical_parts(polygons):
+            return sorted((canonical(shell), sorted(map(canonical, holes)))
+                          for shell, *holes in polygons)
+
+        self.assertEqual(canonical_parts(result.coordinates), canonical_parts(expected))
+        self.assertEqual(pico.antimeridian.antimeridian_cut(result), result)
+
     def test_contains(self):
         self.assertFalse(pico.antimeridian.contains(
             [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0)],
@@ -485,14 +500,109 @@ class AntimerdianTests(unittest.TestCase):
         self.assertEqual(len(res.coordinates), 2)
 
     def test_polygon_split_holes(self):
-        res = pico.antimeridian.antimeridian_cut(
-                pico.Polygon([[(172, -20), (-179, -20), (-177, -25), (172, -25), (172, -20)],
-                              [(174, -22), (-179, -22), (-179, -23), (174, -22)]])
-                )
-        self.assertTrue(isinstance(res, pico.MultiPolygon))
-        self.assertEqual(len(res.coordinates), 2)
-        self.assertEqual(len(res.coordinates[0]), 2)
-        self.assertEqual(len(res.coordinates[1]), 2)
+        shell = [(170, 0), (-170, 0), (-170, 10), (170, 10), (170, 0)]
+        crossing = [(175, 2), (175, 8), (-175, 8), (-175, 2), (175, 2)]
+        enclosed = [(-174, 3), (-174, 7), (-172, 7), (-172, 3), (-174, 3)]
+        result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell, crossing, enclosed]))
+        self.assertIsInstance(result, pico.MultiPolygon)
+        self.assert_polygon_parts(result, [
+            [[(170, 0), (180, 0), (180, 2), (175, 2), (175, 8), (180, 8),
+              (180, 10), (170, 10), (170, 0)]],
+            [[(-180, 0), (-170, 0), (-170, 10), (-180, 10), (-180, 8), (-175, 8),
+              (-175, 2), (-180, 2), (-180, 0)], enclosed],
+        ])
+
+    def test_concave_polygon_split(self):
+        shell = [(170, 0), (-170, 0), (-170, 3), (175, 3),
+                 (175, 7), (-170, 7), (-170, 10), (170, 10)]
+        expected = [
+            [[(170, 0), (180, 0), (180, 3), (175, 3), (175, 7), (180, 7),
+              (180, 10), (170, 10), (170, 0)]],
+            [[(-180, 0), (-170, 0), (-170, 3), (-180, 3), (-180, 0)]],
+            [[(-180, 7), (-170, 7), (-170, 10), (-180, 10), (-180, 7)]],
+        ]
+        for ring in (shell, shell[::-1], shell[3:] + shell[:3]):
+            result = pico.antimeridian.antimeridian_cut(pico.Polygon([ring]))
+            self.assert_polygon_parts(result, expected)
+
+    def test_polygon_seam_contacts(self):
+        shell = [(170, 0), (-170, 0), (-170, 10), (170, 10), (170, 0)]
+        west = [(170, 0), (180, 0), (180, 10), (170, 10), (170, 0)]
+        east = [(-180, 0), (-170, 0), (-170, 10), (-180, 10), (-180, 0)]
+        cases = [
+            ([(175, 3), (175, 7), (180, 5), (175, 3)],
+             [[west[:2] + [(180, 5)] + west[2:], [(175, 3), (175, 7), (180, 5), (175, 3)]],
+              [east]]),
+            ([(175, 3), (175, 7), (180, 7), (180, 3), (175, 3)],
+             [[west[:2] + [(180, 3), (175, 3), (175, 7), (180, 7)] + west[2:]],
+              [east[:-1] + [(-180, 7), (-180, 3), east[0]]]]),
+        ]
+        for hole, expected in cases:
+            with self.subTest(hole=hole):
+                result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell, hole]))
+                self.assert_polygon_parts(result, expected)
+
+    def test_polygon_tangent_to_dateline(self):
+        shell = [(170, 0), (-180, 5), (170, 10), (170, 0)]
+        result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell]))
+        self.assertIsInstance(result, pico.Polygon)
+        self.assertEqual(result.coordinates, [[(170, 0), (180, 5), (170, 10), (170, 0)]])
+
+        shell = [(170, 0), (180, 0), (180, 10), (170, 10), (170, 0)]
+        hole = [(175, 3), (175, 7), (-180, 5), (175, 3)]
+        result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell, hole]))
+        self.assertIsInstance(result, pico.Polygon)
+        self.assert_polygon_parts(pico.MultiPolygon([result.coordinates]), [
+            [shell[:2] + [(180, 5)] + shell[2:], [(175, 3), (175, 7), (180, 5), (175, 3)]],
+        ])
+
+    def test_multipolygon_cut_preserves_dimensions_and_members(self):
+        crossing = [[(175, 0, 10), (-175, 0, 30), (-175, 10, 50),
+                     (175, 10, 30), (175, 0, 10)]]
+        unchanged = [[(10, 10, 5), (11, 10, 5), (10, 11, 5), (10, 10, 5)]]
+        geom = pico.MultiPolygon([crossing, unchanged], crs=DEFAULTCRS)
+        result = pico.antimeridian.antimeridian_cut(geom)
+        self.assertEqual(result.crs, DEFAULTCRS)
+        self.assertEqual(result.coordinates[-1], unchanged)
+        self.assert_polygon_parts(result, [
+            [[(175, 0, 10), (180, 0, 20), (180, 10, 40), (175, 10, 30), (175, 0, 10)]],
+            [[(-180, 0, 20), (-175, 0, 30), (-175, 10, 50), (-180, 10, 40), (-180, 0, 20)]],
+            unchanged,
+        ])
+        feature = pico.Feature(geom, {"name": "test"}, id=1)
+        data = json.loads(pico.tostring(feature))
+        self.assertEqual(data["geometry"]["type"], "MultiPolygon")
+        self.assertEqual(data["bbox"], [-180, 0, 5, 180, 11, 50])
+        self.assertEqual(data["properties"], feature.properties)
+        self.assertEqual(data["id"], feature.id)
+
+    def test_unsupported_polar_or_ambiguous_polygon(self):
+        cases = [
+            ([(0, 80), (120, 80), (-120, 80), (0, 80)], "winds around a pole"),
+            ([(100, 0), (-80, 0), (-100, 10), (100, 0)], "ambiguous 180-degree edge"),
+        ]
+        for shell, message in cases:
+            with self.subTest(shell=shell):
+                polygon = pico.Polygon([shell])
+                with self.assertRaisesRegex(ValueError, message):
+                    pico.todict(polygon)
+                self.assertEqual(pico.todict(polygon, antimeridian_cutting=False)["type"],
+                                 "Polygon")
+
+    def test_polygon_cut_rejects_intersections_that_round_together(self):
+        shell = [(100, 39), (-179.99999999999997, 40), (100, 41), (100, 39)]
+        with self.assertRaisesRegex(ValueError, "collapse at floating-point precision"):
+            pico.todict(pico.Polygon([shell]))
+
+    def test_polygon_crossing_near_180_degree_threshold(self):
+        a, b = 179.99999999999997, -3e-14
+        shell = [(a, 10), (b, 10), (b, 20), (a, 20), (a, 10)]
+        result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell]))
+        self.assertIsInstance(result, pico.MultiPolygon)
+        self.assert_polygon_parts(result, [
+            [[(a, 10), (180, 10), (180, 20), (a, 20), (a, 10)]],
+            [[(-180, 10), (b, 10), (b, 20), (-180, 20), (-180, 10)]],
+        ])
 
     def test_multilinestring_split(self):
         res = pico.antimeridian.antimeridian_cut(

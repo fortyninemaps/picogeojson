@@ -1,56 +1,12 @@
 # Implements antimeridian cutting
-import itertools
+from .polygon_clipping import clip_polygon
 from .types import (LineString, MultiLineString,
                     Polygon, MultiPolygon,
                     GeometryCollection,
                     Feature, FeatureCollection)
 
-PRECISION = 1e-8
-
 def _seg_crosses(x0, x1):
     return abs(x0-x1) > 180
-
-def _split(pt0, pt1):
-    # compute offset from antimeridian
-    dx0 = float(abs((pt0[0] + 360) % 360 - 180))
-    dx1 = float(abs((pt1[0] + 360) % 360 - 180))
-    return round((dx1 * pt0[1] + dx0 * pt1[1]) / (dx0 + dx1), 8)
-
-def _split_coordinate_string(coordinates):
-    parts = []
-    coords = [coordinates[0]]
-    for i in range(len(coordinates)-1):
-        pt0 = coordinates[i]
-        pt1 = coordinates[i+1]
-        if _seg_crosses(pt0[0], pt1[0]):
-            ymerid = _split(pt0, pt1)
-            if pt0[0]>0:
-                # moving east
-                coords.append((180, ymerid))
-            else:
-                coords.append((-180+PRECISION, ymerid))
-            parts.append(coords)
-            if pt0[0]>0:
-                # moving east
-                coords = [(-180+PRECISION, ymerid), pt1]
-            else:
-                coords = [(180, ymerid), pt1]
-        else:
-            coords.append(pt1)
-    parts.append(coords)
-    return parts
-
-def _close_ring(coordinates):
-    if coordinates[0] != coordinates[-1]:
-        coordinates.append(coordinates[0])
-    return coordinates
-
-def _split_ring(ring):
-    parts = _split_coordinate_string(ring)
-    if len(parts) != 1 and parts[0][0] != 180:
-        p = parts.pop()
-        parts[0].extend(p)
-    return [_close_ring(p) for p in parts]
 
 def contains(poly0, poly1):
     """ Does poly0 contain poly1?
@@ -158,8 +114,10 @@ def antimeridian_cut(obj):
         Feature             Feature
         FeatureCollection   FeatureCollection
 
-    A line that touches or follows the antimeridian may have its seam
-    longitudes normalised without changing geometry type.
+    Touching the antimeridian may normalise seam longitudes without changing
+    geometry type. Cutting polygons assumes the shorter longitude path along
+    each edge. A ring winding around a pole, a shell spanning a full turn, or
+    an ambiguous cut raises ValueError.
     """
     if isinstance(obj, LineString):
         parts = _split_line(obj.coordinates)
@@ -169,29 +127,18 @@ def antimeridian_cut(obj):
             return LineString(parts[0], obj.crs)
         return obj
     elif isinstance(obj, Polygon):
-        if _crosses_antimeridian(obj.coordinates[0]):
-            outer_rings = _split_ring(obj.coordinates[0])
-            if len(obj.coordinates) != 1:
-                inner_rings = list(itertools.chain(*[_split_ring(hole)
-                                    for hole in obj.coordinates[1:]]))
-            else:
-                inner_rings = []
-            parts = []
-            for ring in outer_rings:
-                part = [ring]
-                for hole in inner_rings:
-                    if contains(ring, hole):
-                        part.append(hole)
-                parts.append(part)
+        parts = clip_polygon(obj.coordinates)
+        if len(parts) > 1:
             return MultiPolygon(parts, obj.crs)
-        else:
-            return obj
+        if parts[0] is not obj.coordinates:
+            return Polygon(parts[0], obj.crs)
+        return obj
     elif isinstance(obj, MultiLineString):
         parts = [part for line in obj.coordinates for part in _split_line(line)]
         return MultiLineString(parts, obj.crs)
     elif isinstance(obj, MultiPolygon):
-        parts = [antimeridian_cut(Polygon(c)) for c in obj.coordinates]
-        return MultiPolygon([p.coordinates for p in parts], obj.crs)
+        parts = [part for polygon in obj.coordinates for part in clip_polygon(polygon)]
+        return MultiPolygon(parts, obj.crs)
     elif isinstance(obj, GeometryCollection):
         parts = [antimeridian_cut(geom) for geom in obj.geometries]
         return GeometryCollection(parts, obj.crs)

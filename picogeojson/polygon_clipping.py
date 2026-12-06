@@ -1,0 +1,247 @@
+""" Planar clipping of unwrapped polygon rings against longitude strips. """
+
+from collections import Counter, defaultdict
+from fractions import Fraction
+from math import ceil, floor
+
+
+def clip_polygon(coordinates):
+    """ Cut normalised longitude/latitude rings at the antimeridian. """
+    if (not any(_crosses_seam(a[0], b[0]) for ring in coordinates
+                for a, b in zip(ring, ring[1:]))
+            or any(abs(p[0]) > 180 for ring in coordinates for p in ring)):
+        return [coordinates]
+
+    shell = _unwrap(coordinates[0], exterior=True)
+    west = min(p[0] for p in shell)
+    east = max(p[0] for p in shell)
+    if east - west >= 360:
+        raise ValueError("cannot cut a polygon spanning a full turn of longitude")
+
+    rings = [shell]
+    for hole_coordinates in coordinates[1:]:
+        hole = _unwrap(hole_coordinates, exterior=False)
+        first = ceil((west - min(p[0] for p in hole)) / 360)
+        last = floor((east - max(p[0] for p in hole)) / 360)
+        if first != last:
+            raise ValueError("cannot align a polygon hole with its unwrapped shell")
+        hole = [_shift(p, first * 360) for p in hole]
+        if not _contains_ring(shell, hole):
+            raise ValueError("polygon hole lies outside its unwrapped shell")
+        rings.append(hole)
+
+    parts = []
+    for strip in range(floor((west + 180) / 360), ceil((east + 180) / 360)):
+        offset = strip * 360
+        polygons = _clip_strip(rings, offset - 180, offset + 180)
+        parts.extend(_wrap_polygons(polygons, offset))
+    if not parts:
+        raise ValueError("antimeridian cutting produced no polygon area")
+    return parts
+
+
+def _crosses_seam(a, b):
+    delta = abs(a - b)
+    # A float subtraction can round to 180 from either side of the threshold.
+    return delta > 180 or (delta == 180 and abs(Fraction(a) - Fraction(b)) > 180)
+
+
+def _shift(point, longitude_offset):
+    return (point[0] + longitude_offset, *point[1:])
+
+
+def _unwrap(coordinates, exterior):
+    # Exact predicates keep coincident crossings and very short edges distinct
+    # while building the topology. Convert back to JSON numbers at the end.
+    points = (tuple(map(Fraction, position)) for position in coordinates)
+    first = next(points)
+    previous = first
+    ring = [first]
+    offset = 0
+    for point in points:
+        delta = point[0] - previous[0]
+        if abs(delta) == 180:
+            raise ValueError("cannot cut a polygon with an ambiguous 180-degree edge")
+        if delta > 180:
+            offset -= 360
+        elif delta < -180:
+            offset += 360
+        position = _shift(point, offset)
+        if position != ring[-1]:
+            if position[:2] == ring[-1][:2]:
+                raise ValueError("conflicting polygon ordinates at a shared vertex")
+            ring.append(position)
+        previous = point
+
+    if offset:
+        raise ValueError("cannot cut a polygon ring that winds around a pole")
+    area = _signed_area_twice(ring)
+    if len(ring) < 4 or ring[0] != ring[-1] or area == 0:
+        raise ValueError("cannot cut a polygon with a degenerate ring")
+    return ring if (area > 0) == exterior else ring[::-1]
+
+
+def _signed_area_twice(ring):
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:]))
+
+
+def _point_location(point, ring):
+    """ Return 1 inside, -1 outside, and 0 on the boundary. """
+    x, y = point[:2]
+    inside = False
+    for a, b in zip(ring, ring[1:]):
+        cross = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+        if (cross == 0 and min(a[0], b[0]) <= x <= max(a[0], b[0])
+                and min(a[1], b[1]) <= y <= max(a[1], b[1])):
+            return 0
+        if (a[1] > y) != (b[1] > y) and (cross > 0) == (b[1] > a[1]):
+            inside = not inside
+    return 1 if inside else -1
+
+
+def _contains_ring(shell, hole):
+    # A hole can touch its shell at an isolated vertex.
+    for point in hole[:-1]:
+        location = _point_location(point, shell)
+        if location != 0:
+            return location == 1
+    return False
+
+
+def _at_longitude(a, b, longitude):
+    fraction = (longitude - a[0]) / (b[0] - a[0])
+    return (longitude, *(start + (end - start) * fraction
+                         for start, end in zip(a[1:], b[1:])))
+
+
+def _clip_strip(rings, west, east):
+    upward_seams = {west: False, east: True}
+    positions = {}
+    edges = []
+    balance = Counter()
+
+    def remember(point):
+        xy = point[:2]
+        if positions.setdefault(xy, point) != point:
+            raise ValueError("conflicting polygon ordinates at a shared vertex")
+        return xy
+
+    for ring in rings:
+        for a, b in zip(ring, ring[1:]):
+            if max(a[0], b[0]) < west or min(a[0], b[0]) > east:
+                continue
+            if a[0] == b[0] and a[0] in upward_seams:
+                # Rebuild seam edges from the winding imbalance. Retain the
+                # original vertices of edges with area on the strip side.
+                if (b[1] > a[1]) == upward_seams[a[0]]:
+                    remember(a)
+                    remember(b)
+                continue
+            start = (a if west <= a[0] <= east
+                     else _at_longitude(a, b, west if a[0] < west else east))
+            end = (b if west <= b[0] <= east
+                   else _at_longitude(a, b, west if b[0] < west else east))
+            if start[:2] == end[:2]:
+                continue
+            start, end = remember(start), remember(end)
+            edges.append((start, end))
+            balance[start] -= 1
+            balance[end] += 1
+
+    for seam, upward in upward_seams.items():
+        vertices = sorted((xy for xy in positions if xy[0] == seam), reverse=not upward)
+        flow = 0
+        for start, end in zip(vertices, vertices[1:]):
+            # All boundaries keep filled area on the left. At a seam, one
+            # unmatched incoming edge opens a filled interval in that direction.
+            flow += balance[start]
+            if flow == 1:
+                edges.append((start, end))
+            elif flow != 0:
+                raise ValueError("ambiguous polygon boundary along the antimeridian")
+        if vertices and flow + balance[vertices[-1]] != 0:
+            raise ValueError("unclosed polygon boundary along the antimeridian")
+
+    shells = []
+    holes = []
+    for ring in _trace_rings(edges):
+        area = _signed_area_twice(ring)
+        if area > 0:
+            shells.append([ring])
+        elif area < 0:
+            holes.append(ring)
+        else:
+            raise ValueError("antimeridian cutting produced a degenerate ring")
+    for hole in holes:
+        owners = [polygon for polygon in shells if _contains_ring(polygon[0], hole)]
+        if len(owners) != 1:
+            raise ValueError("cannot assign a clipped polygon hole to a shell")
+        owners[0].append(hole)
+    return [[[positions[xy] for xy in ring] for ring in polygon] for polygon in shells]
+
+
+def _clockwise_turn(start, vertex, end):
+    """ Order outgoing rays clockwise from the reversed incoming ray. """
+    ax, ay = start[0] - vertex[0], start[1] - vertex[1]
+    bx, by = end[0] - vertex[0], end[1] - vertex[1]
+    cross = ay * bx - ax * by
+    dot = ax * bx + ay * by
+    if cross == 0:
+        return (0 if dot > 0 else 2, 0)
+    return (1 if cross > 0 else 3, -dot / cross)
+
+
+def _trace_rings(edges):
+    outgoing = defaultdict(list)
+    for index, (start, _) in enumerate(edges):
+        outgoing[start].append(index)
+
+    successors = []
+    for start, end in edges:
+        candidates = outgoing[end]
+        if not candidates:
+            raise ValueError("unclosed polygon boundary after antimeridian cutting")
+        if len(candidates) == 1:
+            successors.append(candidates[0])
+        else:
+            successors.append(min(candidates,
+                                  key=lambda i: _clockwise_turn(start, end, edges[i][1])))
+    if len(set(successors)) != len(edges):
+        raise ValueError("ambiguous polygon boundary after antimeridian cutting")
+
+    visited = set()
+    for index, (start, _) in enumerate(edges):
+        if index in visited:
+            continue
+        path = [start]
+        indices = {start: 0}
+        while index not in visited:
+            visited.add(index)
+            end = edges[index][1]
+            if end in indices:
+                # A point contact can make a boundary walk visit the shell
+                # and a touching hole. Emit a separate ring for each loop.
+                first = indices[end]
+                yield path[first:] + [end]
+                for point in path[first + 1:]:
+                    del indices[point]
+                del path[first + 1:]
+            else:
+                indices[end] = len(path)
+                path.append(end)
+            index = successors[index]
+
+
+def _wrap_polygons(polygons, offset):
+    exact_vertices = {}
+
+    def as_number(value):
+        return int(value) if value.denominator == 1 else float(value)
+
+    def wrap(point):
+        result = tuple(map(as_number, _shift(point, -offset)))
+        if exact_vertices.setdefault(result[:2], point[:2]) != point[:2]:
+            raise ValueError("distinct polygon vertices collapse at floating-point precision")
+        return result
+
+    return [[[wrap(point) for point in ring] for ring in polygon] for polygon in polygons]
