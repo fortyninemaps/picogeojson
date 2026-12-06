@@ -43,7 +43,9 @@ longitude-latitude coordinates.
 
 **`precision`**: *int*: Restrict the number of decimal digits in the written
 coordinates (5 results in precision of 1 meter or better for longitude-latitude
-coordinates).
+coordinates). Polygon parts and holes whose rings have zero area after rounding
+are dropped. If all parts collapse, the result is an empty GeometryCollection
+without a `bbox`.
 
 When reading GeoJSON, *picogeojson* returns a *Map* object, which is a container
 for GeoJSON. Useful methods on *Map* objects include:

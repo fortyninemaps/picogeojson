@@ -456,6 +456,58 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual([-1.111, -7.778, 3.333, 2.222], d["bbox"])
         return
 
+    def test_serialize_precision_drops_collapsed_polygon_fragment(self):
+        shell = [(170, 0), (-179.99999, 0), (-179.99999, 1), (170, 1), (170, 0)]
+        polygon = pico.Polygon([shell])
+        self.assertEqual(len(pico.todict(polygon)["coordinates"]), 2)
+
+        surviving_part = [[[170, 0], [180, 0], [180, 1], [170, 1], [170, 0]]]
+        for geom, expected_type, expected_coordinates in (
+            (polygon, "Polygon", surviving_part),
+            (pico.MultiPolygon([[shell]]), "MultiPolygon", [surviving_part]),
+        ):
+            with self.subTest(expected_type=expected_type):
+                self.assertEqual(pico.todict(geom, precision=3), {
+                    "type": expected_type,
+                    "coordinates": expected_coordinates,
+                    "bbox": [170, 0, 180, 1],
+                })
+
+    def test_serialize_precision_drops_collinear_hole(self):
+        shell = [(170, 0), (-170, 0), (-170, 3), (170, 3), (170, 0)]
+        collinear = [(171.1, 0.2), (171.2, 0.3), (171.3, 0.4001), (171.1, 0.2)]
+        small = [(172, 1), (172, 1.001), (172.001, 1), (172, 1)]
+        polygon = pico.Polygon([shell, collinear, small])
+
+        output = pico.todict(polygon, precision=3)
+        self.assertEqual(output["type"], "MultiPolygon")
+        east, west = output["coordinates"]
+        self.assertEqual(len(east), 2)
+        self.assertEqual(set(map(tuple, east[1])), set(small))
+        self.assertEqual(len(west), 1)
+
+    def test_serialize_precision_when_all_polygon_parts_collapse(self):
+        shell = [(179.99999, 0), (-179.99999, 0), (-179.99999, 1),
+                 (179.99999, 1), (179.99999, 0)]
+        polygon = pico.Polygon([shell], crs=DEFAULTCRS)
+        empty = {"type": "GeometryCollection", "geometries": []}
+        self.assertEqual(pico.todict(polygon, precision=3, write_crs=True),
+                         {**empty, "crs": DEFAULTCRS})
+
+        feature = pico.Feature(polygon, {"name": "seam"}, id=1)
+        serialised = pico.tostring(feature, precision=3)
+        self.assertEqual(json.loads(serialised), {
+            "type": "Feature", "geometry": empty, "properties": {"name": "seam"}, "id": 1,
+        })
+        self.assertEqual(pico.fromstring(serialised).raw.geometry.geometries, [])
+
+    def test_serialize_precision_drops_collapsed_polygon_without_cutting(self):
+        shell = [(0, 0), (0.0001, 0), (0.0001, 1), (0, 1), (0, 0)]
+        self.assertEqual(
+            pico.todict(pico.Polygon([shell]), precision=3, antimeridian_cutting=False),
+            {"type": "GeometryCollection", "geometries": []},
+        )
+
 
 class AntimerdianTests(unittest.TestCase):
 

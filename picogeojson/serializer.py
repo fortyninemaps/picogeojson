@@ -1,13 +1,16 @@
 from collections.abc import Callable, Iterable
+from fractions import Fraction
 from typing import Any, SupportsRound, TypeAlias, TypeVar, cast, overload
 
 import ujson
 
-from ._typing import Coordinates, FilePath, LineCoordinates, Writable, WritablePath
+from ._typing import (Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
+                      PolygonCoordinates, Writable, WritablePath)
 from .antimeridian import antimeridian_cut, _split_line
 from .bbox import geojson_bbox
 from .docstrings import docstring_insert
 from .funcs import identity
+from .polygon_clipping import _signed_area_twice
 from .types import (Feature, FeatureCollection, GeoJSONValue,
                     GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
@@ -33,7 +36,9 @@ serializer_args = """
         Causes geometries and features to have a `crs` member (default False).
 
     precision
-        If set, restricts the precision after the decimal in the output
+        If set, rounds output coordinates and drops polygon parts and holes
+        whose rings have zero area after rounding. If all parts are dropped,
+        the polygon is written as an empty GeometryCollection.
     """
 
 @docstring_insert(serializer_args)
@@ -70,7 +75,7 @@ class Serializer:
         if isinstance(geom, FeatureCollection):
             return self.feature_collection_asdict(geom)
 
-        geometry_type = type(geom).__name__
+        original_type = geometry_type = type(geom).__name__
         validate_coordinates(geometry_type, geom.coordinates)
         coordinates: Coordinates
         if self.antimeridian_cutting and geometry_type == "LineString":
@@ -91,6 +96,22 @@ class Serializer:
 
         if coordinates is not geom.coordinates:
             validate_coordinates(geometry_type, coordinates)
+        if self.prepare_coords is not identity and geometry_type in ("Polygon", "MultiPolygon"):
+            polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"
+                        else (cast(PolygonCoordinates, coordinates),))
+            polygon_parts = [
+                [shell, *(hole for hole in holes if _has_rounded_area(hole))]
+                for shell, *holes in polygons
+                if _has_rounded_area(shell)
+            ]
+            if not polygon_parts:
+                return self.geometry_collection_asdict(GeometryCollection([], geom.crs), root)
+            if original_type == "Polygon" and len(polygon_parts) == 1:
+                geometry_type = "Polygon"
+                coordinates = polygon_parts[0]
+            else:
+                coordinates = polygon_parts
+
         d: dict[str, Any] = {"type": geometry_type, "coordinates": coordinates}
         self._add_bbox(d, root)
         if root and self.write_crs and (geom.crs is not None):
@@ -177,6 +198,14 @@ def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool = 
     else:
         with open(cast(FilePath, f), "w") as fobj:
             fobj.write(data)
+
+
+def _has_rounded_area(ring: LineCoordinates) -> bool:
+    # Use exact decimal values so rounding onto a sloped line gives zero area.
+    xy = [tuple(Fraction(value if isinstance(value, int) else str(value))
+                for value in point[:2]) for point in ring]
+    return _signed_area_twice(xy) != 0
+
 
 @overload
 def fixed_precision(A: Iterable[Any], prec: int = 6) -> list[Any]: ...
