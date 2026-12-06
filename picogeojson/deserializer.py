@@ -47,7 +47,11 @@ class Deserializer:
             return self.fromfile(f)
 
     def fromstring(self, s: str | bytes) -> GeoJSON:
-        return self.deserialize(orjson.loads(s))
+        decoded = orjson.loads(s)
+        # Custom deserializers may retain the decoded mapping.
+        if type(self) is Deserializer and vars(self).keys() == {"defaultcrs"}:
+            return _DecodedDeserializer(self.defaultcrs).deserialize(decoded)
+        return self.deserialize(decoded)
 
     def fromfile(self, f: _Source) -> GeoJSON:
         if hasattr(f, 'read'):
@@ -123,6 +127,18 @@ class Deserializer:
 
     def deserialize(self, d: Mapping[str, Any]) -> GeoJSON:
         return GeoJSON(self._deserialize(d, self.defaultcrs))
+
+
+class _DecodedDeserializer(Deserializer):
+    def __init__(self, crs: CRS | None) -> None:
+        self.defaultcrs = crs
+
+    def _parsePolygon(self, d: Mapping[str, Any], crs: CRS | None) -> Polygon:
+        return Polygon._from_decoded(d["coordinates"], crs)
+
+    def _parseMultiPolygon(self, d: Mapping[str, Any], crs: CRS | None) -> MultiPolygon:
+        return MultiPolygon._from_decoded(d["coordinates"], crs)
+
 
 @docstring_insert(deserializer_args)
 def fromdict(dct: Mapping[str, Any], *, defaultcrs: CRS | None = None) -> GeoJSON:

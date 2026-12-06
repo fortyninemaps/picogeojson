@@ -43,18 +43,20 @@ def _close_and_orient_ring(ring: list[Position], clockwise: bool) -> LineCoordin
         ring.append(ring[0])
     return ring[::-1] if clockwise is is_counterclockwise(ring) else ring
 
+def _prepare_polygon_rings(rings: list[list[Position]]) -> list[LineCoordinates]:
+    return [_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(rings)]
+
 def polygon_converter(obj: Iterable[LineCoordinates]) -> list[LineCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
     rings = [list(ring) for ring in obj]
     validators.validate_coordinates("Polygon", rings, allow_open_rings=True)
-    return [_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(rings)]
+    return _prepare_polygon_rings(rings)
 
 def multipolygon_converter(obj: Iterable[PolygonCoordinates]) -> list[PolygonCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
     polygons = [[list(ring) for ring in polygon] for polygon in obj]
     validators.validate_coordinates("MultiPolygon", polygons, allow_open_rings=True)
-    return [[_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(polygon)]
-            for polygon in polygons]
+    return [_prepare_polygon_rings(polygon) for polygon in polygons]
 
 class After(Generic[_Visited]):
     @recursive_repr()
@@ -148,6 +150,15 @@ class Polygon(After["Polygon"]):
         self.coordinates = polygon_converter(coordinates)
         self.crs = crs
 
+    @classmethod
+    def _from_decoded(cls, coordinates: list[list[Position]], crs: CRS | None) -> Polygon:
+        """Validate and normalize coordinate arrays owned by the JSON decoder."""
+        validators.validate_coordinates("Polygon", coordinates, allow_open_rings=True)
+        polygon = cls.__new__(cls)
+        polygon.coordinates = _prepare_polygon_rings(coordinates)
+        polygon.crs = crs
+        return polygon
+
     def transform(self, func: CoordinateTransform) -> Polygon:
         return Polygon([list(map(func, cx)) for cx in self.coordinates], self.crs)
 
@@ -159,6 +170,16 @@ class MultiPolygon(After["MultiPolygon"]):
     def __init__(self, coordinates: Iterable[PolygonCoordinates], crs: CRS | None = None) -> None:
         self.coordinates = multipolygon_converter(coordinates)
         self.crs = crs
+
+    @classmethod
+    def _from_decoded(cls, coordinates: list[list[list[Position]]],
+                      crs: CRS | None) -> MultiPolygon:
+        """Validate and normalize coordinate arrays owned by the JSON decoder."""
+        validators.validate_coordinates("MultiPolygon", coordinates, allow_open_rings=True)
+        multipolygon = cls.__new__(cls)
+        multipolygon.coordinates = [_prepare_polygon_rings(polygon) for polygon in coordinates]
+        multipolygon.crs = crs
+        return multipolygon
 
     def transform(self, func: CoordinateTransform) -> MultiPolygon:
         return MultiPolygon([[list(map(func, cx)) for cx in poly] for poly in self.coordinates],
