@@ -38,26 +38,23 @@ def close_rings_inplace(obj: _Rings) -> _Rings:
 def as_closed_lists(obj: Iterable[object]) -> list[Any]:
     return close_rings_inplace(as_nested_lists(obj))
 
+def _close_and_orient_ring(ring: list[Position], clockwise: bool) -> LineCoordinates:
+    if tuple(ring[0]) != tuple(ring[-1]):
+        ring.append(ring[0])
+    return ring[::-1] if clockwise is is_counterclockwise(ring) else ring
+
 def polygon_converter(obj: Iterable[LineCoordinates]) -> list[LineCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
-    rings = as_nested_lists(obj)
+    rings = [list(ring) for ring in obj]
     validators.validate_coordinates("Polygon", rings, allow_open_rings=True)
-    close_rings_inplace(rings)
-    for i, ring in enumerate(rings):
-        if bool(i) is is_counterclockwise(ring):
-            rings[i] = ring[::-1]
-    return rings
+    return [_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(rings)]
 
 def multipolygon_converter(obj: Iterable[PolygonCoordinates]) -> list[PolygonCoordinates]:
-    """ Ensure that rings closed and correctly oriented. """
-    polygons = as_nested_lists(obj)
+    """ Ensure that rings are closed and correctly oriented. """
+    polygons = [[list(ring) for ring in polygon] for polygon in obj]
     validators.validate_coordinates("MultiPolygon", polygons, allow_open_rings=True)
-    close_rings_inplace(polygons)
-    for j, cx in enumerate(polygons):
-        for i, ring in enumerate(cx):
-            if bool(i) is is_counterclockwise(ring):
-                polygons[j][i] = ring[::-1]
-    return polygons
+    return [[_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(polygon)]
+            for polygon in polygons]
 
 class After(Generic[_Visited]):
     @recursive_repr()

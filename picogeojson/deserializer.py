@@ -81,22 +81,13 @@ class Deserializer:
         crs = d.get("crs", self.defaultcrs)
         coordinates = d["coordinates"]
         validate_coordinates("Polygon", coordinates, allow_open_rings=True)
-        coords = copy.copy(coordinates)
-        for i, ring in enumerate(coords):
-            if ring[0] != ring[-1]:
-                ring.append(ring[0])
-        return Polygon(coords, crs)
+        return Polygon(coordinates, crs)
 
     def _parseMultiPolygon(self, d: Mapping[str, Any]) -> MultiPolygon:
         crs = d.get("crs", self.defaultcrs)
         coordinates = d["coordinates"]
         validate_coordinates("MultiPolygon", coordinates, allow_open_rings=True)
-        coords = copy.deepcopy(coordinates)
-        for j, polygon in enumerate(coords):
-            for i, ring in enumerate(polygon):
-                if ring[0] != ring[-1]:
-                    ring.append(ring[0])
-        return MultiPolygon(coords, crs)
+        return MultiPolygon(copy.deepcopy(coordinates), crs)
 
     def _parseGeometryCollection(self, o: Mapping[str, Any]) -> GeometryCollection:
         crs = o.get("crs", self.defaultcrs)

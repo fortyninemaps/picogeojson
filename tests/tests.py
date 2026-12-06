@@ -46,6 +46,22 @@ class DeserializerTests(unittest.TestCase):
         self.assertEqual(d["properties"], geom.raw.properties)
         return
 
+    def test_fromdict_closes_open_polygon_rings_without_mutating_input(self):
+        open_ring = [(0, 0), (1, 0), (1, 1)]
+        closed_ring = [*open_ring, open_ring[0]]
+        for ring_type in (list, tuple):
+            for geometry_type in ("Polygon", "MultiPolygon"):
+                with self.subTest(ring_type=ring_type, geometry_type=geometry_type):
+                    ring = ring_type(open_ring)
+                    coordinates = [ring] if geometry_type == "Polygon" else [[ring]]
+                    source = {"type": geometry_type, "coordinates": coordinates}
+
+                    result = pico.fromdict(source).raw
+
+                    self.assertEqual(ring, ring_type(open_ring))
+                    expected = [closed_ring] if geometry_type == "Polygon" else [[closed_ring]]
+                    self.assertEqual(result.coordinates, expected)
+
     def test_shorthand_result(self):
         res = pico.fromfile(os.path.join(TESTDATA, 'point.json'))
         self.assertEqual(type(res), GeoJSON)
