@@ -268,6 +268,16 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual(d["properties"], geom.properties)
         return
 
+    def test_todict_preserves_independent_multipolygon_ring_lists(self):
+        ring = [(0, 0), (1, 0), (1, 1), (0, 0)]
+        geom = pico.MultiPolygon([[ring]])
+        coordinates = pico.todict(geom)["coordinates"]
+        self.assertEqual(coordinates, [[ring]])
+
+        polygon = coordinates.pop()
+        polygon.pop().pop()
+        self.assertEqual(geom.coordinates, [[ring]])
+
     def test_serialize_rejects_mutated_coordinates(self):
         line = pico.LineString([(1, 2), (3, 4)])
         feature = pico.Feature(line, {})

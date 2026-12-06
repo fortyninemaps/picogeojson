@@ -8,7 +8,7 @@ import orjson
 
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Writable, WritablePath)
-from .antimeridian import antimeridian_cut, _split_line
+from .antimeridian import antimeridian_cut, _cut_multipolygon, _split_line
 from .bbox import geojson_bbox
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
@@ -102,7 +102,8 @@ class Serializer:
         elif cut:
             _require_antimeridian_cutting_crs(crs)
         original_type = geometry_type = type(geom).__name__
-        validate_coordinates(geometry_type, geom.coordinates)
+        validated_coordinates: Coordinates = geom.coordinates
+        validate_coordinates(geometry_type, validated_coordinates)
         coordinates: Coordinates
         if cut and geometry_type == "LineString":
             parts = self._prepare_line_parts(cast(LineString, geom).coordinates)
@@ -115,12 +116,21 @@ class Serializer:
             coordinates = [part for line in cast(MultiLineString, geom).coordinates
                            for part in self._prepare_line_parts(line)]
         else:
-            if cut and geometry_type in ("Polygon", "MultiPolygon"):
-                geom = antimeridian_cut(cast(Polygon | MultiPolygon, geom))
+            if cut and isinstance(geom, MultiPolygon):
+                clipped = _cut_multipolygon(geom, reuse_validated=True)
+                if clipped is geom:
+                    # Keep polygon and ring lists in todict() independent of the geometry.
+                    validated_coordinates = [[list(ring) for ring in polygon]
+                                             for polygon in geom.coordinates]
+                else:
+                    validated_coordinates = clipped.coordinates
+            elif cut and geometry_type == "Polygon":
+                geom = antimeridian_cut(cast(Polygon, geom))
                 geometry_type = type(geom).__name__
-            coordinates = self.prepare_coords(geom.coordinates)
+                validated_coordinates = geom.coordinates
+            coordinates = self.prepare_coords(validated_coordinates)
 
-        if coordinates is not geom.coordinates:
+        if coordinates is not validated_coordinates:
             validate_coordinates(geometry_type, coordinates)
         if self.prepare_coords is not identity and geometry_type in ("Polygon", "MultiPolygon"):
             polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"

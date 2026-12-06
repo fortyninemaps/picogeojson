@@ -3,6 +3,7 @@ from typing import cast, overload
 
 from ._typing import CRS, LineCoordinates, Position
 from .crs import _require_antimeridian_cutting_crs
+from .orientation import is_counterclockwise
 from .polygon_clipping import clip_polygon
 from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
                     GeometryCollection, LineString, MultiLineString,
@@ -102,6 +103,21 @@ def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
     parts.append(part)
     return parts
 
+
+def _cut_multipolygon(obj: MultiPolygon, *, reuse_validated: bool = False) -> MultiPolygon:
+    """Clip a MultiPolygon, allowing reuse when the caller has validated its rings."""
+    coordinates = obj.coordinates
+    polygons = [part for polygon in coordinates for part in clip_polygon(polygon)]
+    if (reuse_validated and type(coordinates) is list and len(polygons) == len(coordinates)
+            and all(part is polygon for part, polygon in zip(polygons, coordinates))
+            and all(type(polygon) is list
+                    and all(type(ring) is list and is_counterclockwise(ring) is not bool(index)
+                            for index, ring in enumerate(polygon))
+                    for polygon in coordinates)):
+        return obj
+    return MultiPolygon(polygons, obj.crs)
+
+
 @overload
 def antimeridian_cut(obj: Polygon | MultiPolygon) -> Polygon | MultiPolygon: ...
 
@@ -166,7 +182,6 @@ def _antimeridian_cut(obj: GeoJSONValue, inherited_crs: CRS | None) -> GeoJSONVa
         parts = [part for line in obj.coordinates for part in _split_line(line)]
         return MultiLineString(parts, obj.crs)
     elif isinstance(obj, MultiPolygon):
-        polygons = [part for polygon in obj.coordinates for part in clip_polygon(polygon)]
-        return MultiPolygon(polygons, obj.crs)
+        return _cut_multipolygon(obj)
     else:
         return obj
