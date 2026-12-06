@@ -1,24 +1,28 @@
 import copy
+from collections.abc import Mapping
+from typing import Any, IO, TypeAlias, cast
 
 import ujson
 
-import typing
-
 from .types import (Point, LineString, Polygon,
                     MultiPoint, MultiLineString, MultiPolygon,
-                    GeometryCollection, Feature, FeatureCollection)
+                    GeometryCollection, Feature, FeatureCollection,
+                    Geometry, GeoJSONValue)
 
+from ._typing import CRS, FilePath, Readable, ReadablePath
 from .crs import DEFAULTCRS
 
 from .geojson import GeoJSON
 
 from .docstrings import docstring_insert
 
+_Source: TypeAlias = FilePath | Readable | ReadablePath
+
 deserializer_args = """
     Parameters
     ----------
 
-    defaultcrs : dict, optional
+    defaultcrs
         Default CRS member for incoming geometries. When inputs have no CRS
         member, this CRS is assumed. In accordance with RFC 7946, this is taken
         to be longitude and latitude on the WGS84 ellipsoid, however this
@@ -28,52 +32,51 @@ deserializer_args = """
 
 @docstring_insert(deserializer_args)
 class Deserializer(object):
-    """ Parses GeoJSON strings and returns namedtuples. Strings can be passed
-    by file using deserializer.fromfile() or by value using
-    deserializer.fromstring().
+    """ Parse GeoJSON with deserializer.fromfile() or deserializer.fromstring().
 
     {}"""
-    def __init__(self, defaultcrs=None):
+    def __init__(self, defaultcrs: CRS | None = None) -> None:
         if defaultcrs is None:
             defaultcrs = DEFAULTCRS
         self.defaultcrs = defaultcrs
         return
 
-    def __call__(self, f):
+    def __call__(self, f: _Source) -> GeoJSON:
         try:
-            return self.fromstring(f)
+            return self.fromstring(cast(str | bytes, f))
         except (TypeError, ValueError):
             return self.fromfile(f)
 
-    def fromstring(self, s):
-        return self.deserialize(ujson.loads(s))
+    def fromstring(self, s: str | bytes) -> GeoJSON:
+        # ujson accepts both forms, including when the caller has a union type.
+        return self.deserialize(ujson.loads(cast(str, s)))
 
-    def fromfile(self, f):
+    def fromfile(self, f: _Source) -> GeoJSON:
         if hasattr(f, 'read'):
-            return self.deserialize(ujson.load(f))
+            return self.deserialize(ujson.load(cast(IO[Any], f)))
         elif hasattr(f, 'open'):
-            with f.open() as f:
-                return self.deserialize(ujson.load(f))
-        with open(f) as f:
-            return self.deserialize(ujson.load(f))
+            with cast(ReadablePath, f).open() as stream:
+                return self.deserialize(ujson.load(cast(IO[Any], stream)))
+        with open(cast(FilePath, f)) as stream:
+            return self.deserialize(ujson.load(stream))
 
-    def _parsePoint(self, d):
+    def _parsePoint(self, d: Mapping[str, Any]) -> Point:
         crs = d.get("crs", self.defaultcrs)
         return Point(d["coordinates"], crs)
 
-    def _parseMultiPoint(self, d):
+    def _parseMultiPoint(self, d: Mapping[str, Any]) -> MultiPoint:
         crs = d.get("crs", self.defaultcrs)
         return MultiPoint(d["coordinates"], crs)
 
-    def _parseLineString(self, d):
+    def _parseLineString(self, d: Mapping[str, Any]) -> LineString:
         crs = d.get("crs", self.defaultcrs)
         return LineString(d["coordinates"], crs)
 
-    def _parseMultiLineString(self, d):
+    def _parseMultiLineString(self, d: Mapping[str, Any]) -> MultiLineString:
         crs = d.get("crs", self.defaultcrs)
         return MultiLineString(d["coordinates"], crs)
 
-    def _parsePolygon(self, d):
+    def _parsePolygon(self, d: Mapping[str, Any]) -> Polygon:
         crs = d.get("crs", self.defaultcrs)
         coords = copy.copy(d["coordinates"])
         for i, ring in enumerate(coords):
@@ -81,7 +84,7 @@ class Deserializer(object):
                 ring.append(ring[0])
         return Polygon(coords, crs)
 
-    def _parseMultiPolygon(self, d):
+    def _parseMultiPolygon(self, d: Mapping[str, Any]) -> MultiPolygon:
         crs = d.get("crs", self.defaultcrs)
         coords = copy.deepcopy(d["coordinates"])
         for j, polygon in enumerate(coords):
@@ -90,25 +93,26 @@ class Deserializer(object):
                     ring.append(ring[0])
         return MultiPolygon(coords, crs)
 
-    def _parseGeometryCollection(self, o):
+    def _parseGeometryCollection(self, o: Mapping[str, Any]) -> GeometryCollection:
         crs = o.get("crs", self.defaultcrs)
-        geoms = [self._deserialize(g) for g in o["geometries"]]
+        geoms = [cast(Geometry, self._deserialize(g)) for g in o["geometries"]]
         return GeometryCollection(geoms, crs)
 
-    def _parseFeature(self, o):
+    def _parseFeature(self, o: Mapping[str, Any]) -> Feature:
         crs = o.get("crs", self.defaultcrs)
-        geom = self._deserialize(o["geometry"])
+        geom = cast(Geometry, self._deserialize(o["geometry"]))
         prop = o["properties"]
         fid = o.get("id", None)
         return Feature(geom, prop, fid, crs)
 
-    def _parseFeatureCollection(self, o):
+    def _parseFeatureCollection(self, o: Mapping[str, Any]) -> FeatureCollection:
         crs = o.get("crs", self.defaultcrs)
         features = [self._parseFeature(f) for f in o["features"]]
         return FeatureCollection(features, crs)
 
-    def _deserialize(self, d):
+    def _deserialize(self, d: Mapping[str, Any]) -> GeoJSONValue:
         t = d["type"]
+        raw: GeoJSONValue
         if t == "FeatureCollection":
             raw = self._parseFeatureCollection(d)
         elif t == "Feature":
@@ -131,26 +135,26 @@ class Deserializer(object):
             raise TypeError("Unrecognized type {0}".format(t))
         return raw
 
-    def deserialize(self, d):
+    def deserialize(self, d: Mapping[str, Any]) -> GeoJSON:
         return GeoJSON(self._deserialize(d))
 
 @docstring_insert(deserializer_args)
-def fromdict(dct: dict, **kw) -> GeoJSON:
-    """ Read a dictionary and return the GeoJSON object.
+def fromdict(dct: Mapping[str, Any], *, defaultcrs: CRS | None = None) -> GeoJSON:
+    """ Parse a GeoJSON mapping.
     {} """
-    d = Deserializer(**kw)
+    d = Deserializer(defaultcrs=defaultcrs)
     return d.deserialize(dct)
 
 @docstring_insert(deserializer_args)
-def fromfile(f: typing.TextIO, **kw) -> GeoJSON:
-    """ Read a JSON file and return the GeoJSON object.
+def fromfile(f: _Source, *, defaultcrs: CRS | None = None) -> GeoJSON:
+    """ Read a GeoJSON file.
     {} """
-    d = Deserializer(**kw)
+    d = Deserializer(defaultcrs=defaultcrs)
     return d.fromfile(f)
 
 @docstring_insert(deserializer_args)
-def fromstring(s: str, **kw) -> GeoJSON:
-    """ Read a JSON string and return the GeoJSON object.
+def fromstring(s: str | bytes, *, defaultcrs: CRS | None = None) -> GeoJSON:
+    """ Parse GeoJSON text.
     {} """
-    d = Deserializer(**kw)
+    d = Deserializer(defaultcrs=defaultcrs)
     return d.fromstring(s)

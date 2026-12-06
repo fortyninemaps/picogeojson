@@ -10,6 +10,8 @@ GeoJSON. It emphasizes standard compliance ([RFC
 7946](https://tools.ietf.org/html/rfc7946)) and ergonomics. It is a pure-Python
 module for ease of installation and distribution.
 
+Requires Python 3.10 or later.
+
 ## Encoding and Decoding
 
 GeoJSON files or strings are read using `fromstring()`, `fromfile()`,  or

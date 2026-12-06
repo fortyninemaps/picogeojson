@@ -1,9 +1,12 @@
 import itertools
-from . import (Point, MultiPoint, LineString, MultiLineString,
-               Polygon, MultiPolygon, GeometryCollection,
-               FeatureCollection)
+from collections.abc import Iterable, Iterator
+from typing import cast
 
-def merge(items):
+from .types import (Point, MultiPoint, LineString, MultiLineString,
+                    Polygon, MultiPolygon, GeometryCollection,
+                    Feature, FeatureCollection, Geometry, GeoJSONValue)
+
+def merge(items: Iterable[GeoJSONValue]) -> GeoJSONValue:
     """ Combine a list of GeoJSON objects into the single most specific type
     that retains all information.
 
@@ -33,65 +36,63 @@ def merge(items):
             raise ValueError("all inputs must share the same CRS")
 
         if t0 == "Point":
-            return MultiPoint([g.coordinates for g in items], crs=items[0].crs)
+            return MultiPoint([g.coordinates for g in cast(list[Point], items)], crs=items[0].crs)
         elif t0 == "LineString":
-            return MultiLineString([g.coordinates for g in items], crs=items[0].crs)
+            lines = cast(list[LineString], items)
+            return MultiLineString([g.coordinates for g in lines], crs=items[0].crs)
         elif t0 == "Polygon":
-            return MultiPolygon([g.coordinates for g in items], crs=items[0].crs)
+            return MultiPolygon([g.coordinates for g in cast(list[Polygon], items)], crs=items[0].crs)
         elif t0 == "GeometryCollection":
-            return GeometryCollection(items, crs=items[0].crs)
+            return GeometryCollection(cast(list[GeometryCollection], items), crs=items[0].crs)
         elif t0 == "Feature":
-            return FeatureCollection(items, crs=items[0].crs)
+            return FeatureCollection(cast(list[Feature], items), crs=items[0].crs)
         elif t0 == "FeatureCollection":
-            features = itertools.chain.from_iterable([f.features for f in items])
-            return FeatureCollection(list(features), crs=items[0].crs)
+            collections = cast(list[FeatureCollection], items)
+            members = itertools.chain.from_iterable([f.features for f in collections])
+            return FeatureCollection(list(members), crs=items[0].crs)
         else:
             raise TypeError("unhandled type '{}'".format(type(items[0]).__name__))
     elif "Feature" not in (type(g).__name__ for g in items) and \
          "FeatureCollection" not in (type(g).__name__ for g in items):
-        return GeometryCollection(items)
+        return GeometryCollection(cast(list[Geometry], items))
     elif all(type(g).__name__ in ("Feature", "FeatureCollection") for g in items):
-        features = []
+        features: list[Feature] = []
         for item in items:
             if type(item).__name__ == "Feature":
-                features.append(item)
+                features.append(cast(Feature, item))
             else:
-                features.extend(item.features)
+                features.extend(cast(FeatureCollection, item).features)
         return FeatureCollection(features)
     else:
         raise TypeError("no rule to merge {}".format(set(type(g).__name__ for g in items)))
 
-def burst(item):
-    """ Generator that breaks a composite GeoJSON type into atomic Points,
-    LineStrings, Polygons, or Features. """
+def burst(item: GeoJSONValue) -> Iterator[Point | LineString | Polygon | Feature]:
+    """ Break a composite GeoJSON object into its atomic members. """
     if type(item).__name__ == "GeometryCollection":
-        for geometry in item.geometries:
+        for geometry in cast(GeometryCollection, item).geometries:
             for subgeometry in burst(geometry):
                 subgeometry.crs = item.crs
                 yield subgeometry
 
     elif type(item).__name__ == "FeatureCollection":
-        for feature in item.features:
+        for feature in cast(FeatureCollection, item).features:
             if item.crs is not None:
                 feature.crs = item.crs
             yield feature
 
     elif type(item).__name__ == "MultiPoint":
-        for coords in item.coordinates:
-            pt = Point(coords, crs=item.crs)
-            yield pt
+        for position in cast(MultiPoint, item).coordinates:
+            yield Point(position, crs=item.crs)
 
     elif type(item).__name__ == "MultiLineString":
-        for coords in item.coordinates:
-            geom = LineString(coords, crs=item.crs)
-            yield geom
+        for line in cast(MultiLineString, item).coordinates:
+            yield LineString(line, crs=item.crs)
 
     elif type(item).__name__ == "MultiPolygon":
-        for coords in item.coordinates:
-            geom = Polygon(coords, crs=item.crs)
-            yield geom
+        for polygon in cast(MultiPolygon, item).coordinates:
+            yield Polygon(polygon, crs=item.crs)
 
     else:
-        yield item
+        yield cast(Point | LineString | Polygon | Feature, item)
 
 

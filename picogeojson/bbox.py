@@ -1,36 +1,43 @@
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain, zip_longest
+from typing import Any, cast
 
-def _coordinate_bbox(geometry_type, coordinates):
+from ._typing import (Coordinates, LineCoordinates, MultiPolygonCoordinates,
+                      PolygonCoordinates, Position)
+from .types import CoordinateGeometry, Feature, FeatureCollection, Geometry, GeometryCollection
+
+def _coordinate_bbox(geometry_type: str, coordinates: Coordinates) -> list[float] | None:
+    positions: Iterable[Position]
     if geometry_type == "Point":
-        positions = (coordinates,)
+        positions = (cast(Position, coordinates),)
     elif geometry_type in ("LineString", "MultiPoint"):
-        positions = coordinates
+        positions = cast(LineCoordinates, coordinates)
     elif geometry_type in ("Polygon", "MultiLineString"):
-        positions = chain.from_iterable(coordinates)
+        positions = chain.from_iterable(cast(PolygonCoordinates, coordinates))
     elif geometry_type == "MultiPolygon":
-        positions = chain.from_iterable(chain.from_iterable(coordinates))
+        positions = chain.from_iterable(chain.from_iterable(cast(MultiPolygonCoordinates, coordinates)))
     else:
         raise TypeError("type '{}' is not a geometry with a bbox".format(geometry_type))
     return coordstring_bbox(positions)
 
-def geom_bbox(geom):
+def geom_bbox(geom: Geometry) -> list[float] | None:
     geometry_type = type(geom).__name__
     if geometry_type == "GeometryCollection":
-        return geometry_collection_bbox(geom)
+        return geometry_collection_bbox(cast(GeometryCollection, geom))
     if not hasattr(geom, "coordinates"):
         raise TypeError("type '{}' is not a geometry with a bbox".format(geometry_type))
-    return _coordinate_bbox(geometry_type, geom.coordinates)
+    return _coordinate_bbox(geometry_type, cast(CoordinateGeometry, geom).coordinates)
 
-def feature_bbox(feature):
+def feature_bbox(feature: Feature) -> list[float] | None:
     return geom_bbox(feature.geometry)
 
-def geometry_collection_bbox(coll):
+def geometry_collection_bbox(coll: GeometryCollection) -> list[float] | None:
     return _combine_bboxes(map(geom_bbox, coll.geometries))
 
-def feature_collection_bbox(coll):
+def feature_collection_bbox(coll: FeatureCollection) -> list[float] | None:
     return _combine_bboxes(map(feature_bbox, coll.features))
 
-def geojson_bbox(data):
+def geojson_bbox(data: Mapping[str, Any]) -> list[float] | None:
     """ Return the bounds of the coordinates in a serialised GeoJSON object. """
     geometry_type = data["type"]
     if geometry_type == "Feature":
@@ -41,8 +48,8 @@ def geojson_bbox(data):
         return _combine_bboxes(map(geojson_bbox, data["geometries"]))
     return _coordinate_bbox(geometry_type, data["coordinates"])
 
-def _combine_bboxes(boxes):
-    def corners():
+def _combine_bboxes(boxes: Iterable[list[float] | None]) -> list[float] | None:
+    def corners() -> Iterator[Position]:
         for box in boxes:
             if box is not None:
                 ndim = len(box) // 2
@@ -50,7 +57,7 @@ def _combine_bboxes(boxes):
                 yield box[ndim:]
     return coordstring_bbox(corners())
 
-def coordstring_bbox(coordinates):
+def coordstring_bbox(coordinates: Iterable[Position]) -> list[float] | None:
     """ Return lower bounds followed by upper bounds, in coordinate axis order.
     Positions without an optional ordinate contribute only to their own axes.
     """
@@ -58,9 +65,9 @@ def coordstring_bbox(coordinates):
     upper = []
     missing = object()
     for axis in zip_longest(*coordinates, fillvalue=missing):
-        if missing in axis:
-            axis = [value for value in axis if value is not missing]
-        lower.append(min(axis))
-        upper.append(max(axis))
+        values = (cast(Sequence[float], axis) if missing not in axis
+                  else [cast(float, value) for value in axis if value is not missing])
+        lower.append(min(values))
+        upper.append(max(values))
     return lower + upper if lower else None
 

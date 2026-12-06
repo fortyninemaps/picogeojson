@@ -1,14 +1,16 @@
 # Implements antimeridian cutting
-from .polygon_clipping import clip_polygon
-from .types import (LineString, MultiLineString,
-                    Polygon, MultiPolygon,
-                    GeometryCollection,
-                    Feature, FeatureCollection)
+from typing import overload
 
-def _seg_crosses(x0, x1):
+from ._typing import LineCoordinates, Position
+from .polygon_clipping import clip_polygon
+from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
+                    GeometryCollection, LineString, MultiLineString,
+                    MultiPolygon, Polygon)
+
+def _seg_crosses(x0: float, x1: float) -> bool:
     return abs(x0-x1) > 180
 
-def contains(poly0, poly1):
+def contains(poly0: LineCoordinates, poly1: LineCoordinates) -> bool:
     """ Does poly0 contain poly1?
     As an initial implementation, returns True if any vertex of poly1 is within
     poly0.
@@ -25,7 +27,7 @@ def contains(poly0, poly1):
         return False
 
     # check each vertex
-    def _isleft(p, p0, p1):
+    def _isleft(p: Position, p0: Position, p1: Position) -> bool:
         return ((p1[0]-p0[0])*(p[1]-p0[1]) - (p[0]-p0[0])*(p1[1]-p0[1])) > 0
 
     for p in poly1:
@@ -43,7 +45,7 @@ def contains(poly0, poly1):
             return True
     return False
 
-def _crosses_antimeridian(coordinates):
+def _crosses_antimeridian(coordinates: LineCoordinates) -> bool:
     """ Determines whether a geometry or feature crosses the antimeridian by
     searching exhaustively.
     """
@@ -52,17 +54,17 @@ def _crosses_antimeridian(coordinates):
             return True
     return False
 
-def _seam_towards(seam, longitude):
+def _seam_towards(seam: float, longitude: float) -> float:
     return -seam if _seg_crosses(seam, longitude) else seam
 
-def _split_line(coordinates):
+def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
     """ Split a line with longitudes in [-180, 180] into continuous parts. """
     if not _crosses_antimeridian(coordinates) or any(abs(p[0]) > 180 for p in coordinates):
         return [coordinates]
 
     start = coordinates[0]
     part = [start]
-    parts = []
+    parts: list[LineCoordinates] = []
     leading_seam = abs(start[0]) == 180
 
     for end in coordinates[1:]:
@@ -99,20 +101,26 @@ def _split_line(coordinates):
     parts.append(part)
     return parts
 
-def antimeridian_cut(obj):
-    """ Given a multiple vertex GeoJSON object, *antimeridian_cut* splits the
-    object wherever it crosses the antimeridian. If a split occurs, the return
-    type is according to:
+@overload
+def antimeridian_cut(obj: Polygon | MultiPolygon) -> Polygon | MultiPolygon: ...
 
-        given a             returns a
-        ------------------  ------------------
-        LineString          MultiLineString
-        Polygon             MultiPolygon
-        MultiLineString     MultiLineString
-        MultiPolygon        MultiPolygon
-        GeometryCollection  GeometryCollection
-        Feature             Feature
-        FeatureCollection   FeatureCollection
+@overload
+def antimeridian_cut(obj: LineString | MultiLineString) -> LineString | MultiLineString: ...
+
+@overload
+def antimeridian_cut(obj: Geometry) -> Geometry: ...
+
+@overload
+def antimeridian_cut(obj: Feature) -> Feature: ...
+
+@overload
+def antimeridian_cut(obj: FeatureCollection) -> FeatureCollection: ...
+
+def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
+    """ Split geometries wherever they cross the antimeridian.
+
+    A split promotes a LineString to a MultiLineString or a Polygon to a
+    MultiPolygon.
 
     Touching the antimeridian may normalise seam longitudes without changing
     geometry type. Cutting polygons assumes the shorter longitude path along
@@ -127,21 +135,21 @@ def antimeridian_cut(obj):
             return LineString(parts[0], obj.crs)
         return obj
     elif isinstance(obj, Polygon):
-        parts = clip_polygon(obj.coordinates)
-        if len(parts) > 1:
-            return MultiPolygon(parts, obj.crs)
-        if parts[0] is not obj.coordinates:
-            return Polygon(parts[0], obj.crs)
+        polygons = clip_polygon(obj.coordinates)
+        if len(polygons) > 1:
+            return MultiPolygon(polygons, obj.crs)
+        if polygons[0] is not obj.coordinates:
+            return Polygon(polygons[0], obj.crs)
         return obj
     elif isinstance(obj, MultiLineString):
         parts = [part for line in obj.coordinates for part in _split_line(line)]
         return MultiLineString(parts, obj.crs)
     elif isinstance(obj, MultiPolygon):
-        parts = [part for polygon in obj.coordinates for part in clip_polygon(polygon)]
-        return MultiPolygon(parts, obj.crs)
+        polygons = [part for polygon in obj.coordinates for part in clip_polygon(polygon)]
+        return MultiPolygon(polygons, obj.crs)
     elif isinstance(obj, GeometryCollection):
-        parts = [antimeridian_cut(geom) for geom in obj.geometries]
-        return GeometryCollection(parts, obj.crs)
+        geometries = [antimeridian_cut(geom) for geom in obj.geometries]
+        return GeometryCollection(geometries, obj.crs)
     elif isinstance(obj, Feature):
         return Feature(antimeridian_cut(obj.geometry), obj.properties,
                        obj.id, obj.crs)

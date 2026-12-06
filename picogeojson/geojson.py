@@ -1,54 +1,70 @@
-from typing import Iterator
+from __future__ import annotations
 
-from . import Point, MultiPoint, LineString, MultiLineString, Polygon, MultiPolygon, Feature
-from .types import true
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, TypeVar, cast
+
+from .funcs import true
+from .types import (Point, MultiPoint, LineString, MultiLineString, Polygon,
+                    MultiPolygon, Feature, FeatureCollection, Geometry,
+                    GeometryCollection, GeoJSONValue)
+
+
+_T = TypeVar("_T", bound=GeoJSONValue)
 
 class GeoJSON(object):
 
-    def __init__(self, raw):
+    def __init__(self, raw: GeoJSONValue) -> None:
         self.raw = raw
         return
 
-    def _geometry_getter(self, geom_type):
+    def _geometry_getter(self, geom_type: type[_T]) -> Iterator[_T]:
         objs = [self.raw]
         while len(objs) != 0:
             obj = objs.pop()
             if type(obj).__name__ == geom_type.__name__:
-                yield obj
+                yield cast(_T, obj)
             elif type(obj).__name__ == "GeometryCollection":
-                for geom in obj.geometries:
+                for geom in cast(GeometryCollection, obj).geometries:
                     objs.append(geom)
 
-    def after(self, func, cond=true):
+    def after(self, func: Callable[[GeoJSONValue], GeoJSONValue],
+              cond: Callable[[GeoJSONValue], object] = true) -> GeoJSON:
         return GeoJSON(self.raw.after(func, cond))
 
-    def map(self, func, typ):
+    def map(self, func: Callable[[_T], GeoJSONValue], typ: type[_T]) -> GeoJSON:
         return self.after(
-                func,
+                cast(Callable[[GeoJSONValue], GeoJSONValue], func),
                 lambda obj: type(obj).__name__ == typ.__name__,
         )
 
-    def map_features(self, func, geometry_type=None, properties=None):
-        return self.after(
-                func,
-                lambda obj: type(obj).__name__ == "Feature" and \
-                        (geometry_type is None or type(obj.geometry) == geometry_type.__name__) and \
-                        (properties is None or \
-                            type(obj).__name__ == "Feature" and propmatch(obj.properties, properties)),
-        )
+    def map_features(self, func: Callable[[Feature], Feature],
+                     geometry_type: type[Geometry] | None = None,
+                     properties: Mapping[str, object] | None = None) -> GeoJSON:
+        def matches(obj: GeoJSONValue) -> bool:
+            if type(obj).__name__ != "Feature":
+                return False
+            feature = cast(Feature, obj)
+            return (
+                (geometry_type is None or
+                 cast(object, type(feature.geometry)) == geometry_type.__name__) and
+                (properties is None or
+                 propmatch(cast(Mapping[str, object], feature.properties), properties))
+            )
+        return self.after(cast(Callable[[GeoJSONValue], GeoJSONValue], func), matches)
 
-    def extract(self, typ, **kw):
+    def extract(self, typ: type[_T], **kw: Any) -> Iterator[_T]:
         return self._geometry_getter(typ, **kw)
 
-    def extract_features(self, geometry_type=None, properties=None) -> Iterator[Feature]:
-        """ Returns a generator for Features matching predicates.
+    def extract_features(self, geometry_type: type[Geometry] | None = None,
+                         properties: Mapping[str, object] | None = None) -> Iterator[Feature]:
+        """ Yield features that match the supplied filters.
 
         Parameters
         ----------
-        geometry_type : str
-            Type of Feature "geometry" member
-        properties : dict
-            Mapping of property to value that return values satisfy
+        geometry_type
+            Select features by their geometry type.
+        properties
+            A feature must match every supplied property value.
         """
         if geometry_type is not None and not isinstance(geometry_type, type):
             raise TypeError("expected str geometry_type, got {}".format(type(geometry_type)))
@@ -57,44 +73,40 @@ class GeoJSON(object):
         while len(objs) != 0:
             obj = objs.pop()
             if type(obj).__name__ == "Feature":
+                feature = cast(Feature, obj)
                 typematch = (geometry_type is None) or \
-                        (type(obj.geometry).__name__ == geometry_type.__name__)
-                if typematch and (properties is None or propmatch(obj.properties, properties)):
-                    yield(obj)
+                        (type(feature.geometry).__name__ == geometry_type.__name__)
+                if typematch and (properties is None or
+                                  propmatch(cast(Mapping[str, object], feature.properties), properties)):
+                    yield feature
             elif type(obj).__name__ == "FeatureCollection":
-                for feat in obj.features:
+                for feat in cast(FeatureCollection, obj).features:
                     objs.append(feat)
 
     @property
-    def points(self):
-        """ Returns a generator yielding all Point objects in the result. """
+    def points(self) -> Iterator[Point]:
         return self._geometry_getter(Point)
 
     @property
-    def linestrings(self):
-        """ Returns a generator yielding all LineString objects in the result. """
+    def linestrings(self) -> Iterator[LineString]:
         return self._geometry_getter(LineString)
 
     @property
-    def polygons(self):
-        """ Returns a generator yielding all Polygon objects in the result. """
+    def polygons(self) -> Iterator[Polygon]:
         return self._geometry_getter(Polygon)
 
     @property
-    def multipoints(self):
-        """ Returns a generator yielding all MultiPoint objects in the result. """
+    def multipoints(self) -> Iterator[MultiPoint]:
         return self._geometry_getter(MultiPoint)
 
     @property
-    def multilinestrings(self):
-        """ Returns a generator yielding all MultiLineString objects in the result. """
+    def multilinestrings(self) -> Iterator[MultiLineString]:
         return self._geometry_getter(MultiLineString)
 
     @property
-    def multipolygons(self):
-        """ Returns a generator yielding all MultiPolygon objects in the result. """
+    def multipolygons(self) -> Iterator[MultiPolygon]:
         return self._geometry_getter(MultiPolygon)
 
-def propmatch(testing: dict, required: dict):
+def propmatch(testing: Mapping[str, object], required: Mapping[str, object]) -> bool:
     return all(k in testing for k in required) and \
            all(testing[k] == v for k, v in required.items())

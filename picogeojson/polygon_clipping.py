@@ -1,11 +1,22 @@
 """ Planar clipping of unwrapped polygon rings against longitude strips. """
 
 from collections import Counter, defaultdict
+from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from math import ceil, floor
+from typing import TypeAlias
+
+from ._typing import LineCoordinates, PolygonCoordinates
 
 
-def clip_polygon(coordinates):
+_Position: TypeAlias = tuple[Fraction, ...]
+_XY: TypeAlias = tuple[Fraction, Fraction]
+_Edge: TypeAlias = tuple[_XY, _XY]
+_Ring: TypeAlias = list[_Position]
+_Polygon: TypeAlias = list[_Ring]
+
+
+def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     """ Cut normalised longitude/latitude rings at the antimeridian. """
     if (not any(_crosses_seam(a[0], b[0]) for ring in coordinates
                 for a, b in zip(ring, ring[1:]))
@@ -30,7 +41,7 @@ def clip_polygon(coordinates):
             raise ValueError("polygon hole lies outside its unwrapped shell")
         rings.append(hole)
 
-    parts = []
+    parts: list[PolygonCoordinates] = []
     for strip in range(floor((west + 180) / 360), ceil((east + 180) / 360)):
         offset = strip * 360
         polygons = _clip_strip(rings, offset - 180, offset + 180)
@@ -40,23 +51,23 @@ def clip_polygon(coordinates):
     return parts
 
 
-def _crosses_seam(a, b):
+def _crosses_seam(a: float, b: float) -> bool:
     delta = abs(a - b)
     # A float subtraction can round to 180 from either side of the threshold.
     return delta > 180 or (delta == 180 and abs(Fraction(a) - Fraction(b)) > 180)
 
 
-def _shift(point, longitude_offset):
+def _shift(point: _Position, longitude_offset: int) -> _Position:
     return (point[0] + longitude_offset, *point[1:])
 
 
-def _unwrap(coordinates, exterior):
+def _unwrap(coordinates: LineCoordinates, exterior: bool) -> _Ring:
     # Exact predicates keep coincident crossings and very short edges distinct
     # while building the topology. Convert back to JSON numbers at the end.
     points = (tuple(map(Fraction, position)) for position in coordinates)
     first = next(points)
     previous = first
-    ring = [first]
+    ring: _Ring = [first]
     offset = 0
     for point in points:
         delta = point[0] - previous[0]
@@ -81,11 +92,11 @@ def _unwrap(coordinates, exterior):
     return ring if (area > 0) == exterior else ring[::-1]
 
 
-def _signed_area_twice(ring):
+def _signed_area_twice(ring: Sequence[_Position]) -> Fraction | int:
     return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:]))
 
 
-def _point_location(point, ring):
+def _point_location(point: _Position, ring: Sequence[_Position]) -> int:
     """ Return 1 inside, -1 outside, and 0 on the boundary. """
     x, y = point[:2]
     inside = False
@@ -99,7 +110,7 @@ def _point_location(point, ring):
     return 1 if inside else -1
 
 
-def _contains_ring(shell, hole):
+def _contains_ring(shell: Sequence[_Position], hole: Sequence[_Position]) -> bool:
     # A hole can touch its shell at an isolated vertex.
     for point in hole[:-1]:
         location = _point_location(point, shell)
@@ -108,20 +119,20 @@ def _contains_ring(shell, hole):
     return False
 
 
-def _at_longitude(a, b, longitude):
+def _at_longitude(a: _Position, b: _Position, longitude: int) -> _Position:
     fraction = (longitude - a[0]) / (b[0] - a[0])
-    return (longitude, *(start + (end - start) * fraction
-                         for start, end in zip(a[1:], b[1:])))
+    return (Fraction(longitude), *(start + (end - start) * fraction
+                                   for start, end in zip(a[1:], b[1:])))
 
 
-def _clip_strip(rings, west, east):
-    upward_seams = {west: False, east: True}
-    positions = {}
-    edges = []
-    balance = Counter()
+def _clip_strip(rings: Sequence[_Ring], west: int, east: int) -> list[_Polygon]:
+    upward_seams: dict[int | Fraction, bool] = {west: False, east: True}
+    positions: dict[_XY, _Position] = {}
+    edges: list[_Edge] = []
+    balance: Counter[_XY] = Counter()
 
-    def remember(point):
-        xy = point[:2]
+    def remember(point: _Position) -> _XY:
+        xy = (point[0], point[1])
         if positions.setdefault(xy, point) != point:
             raise ValueError("conflicting polygon ordinates at a shared vertex")
         return xy
@@ -137,13 +148,13 @@ def _clip_strip(rings, west, east):
                     remember(a)
                     remember(b)
                 continue
-            start = (a if west <= a[0] <= east
-                     else _at_longitude(a, b, west if a[0] < west else east))
-            end = (b if west <= b[0] <= east
-                   else _at_longitude(a, b, west if b[0] < west else east))
-            if start[:2] == end[:2]:
+            clipped_start = (a if west <= a[0] <= east
+                             else _at_longitude(a, b, west if a[0] < west else east))
+            clipped_end = (b if west <= b[0] <= east
+                           else _at_longitude(a, b, west if b[0] < west else east))
+            if clipped_start[:2] == clipped_end[:2]:
                 continue
-            start, end = remember(start), remember(end)
+            start, end = remember(clipped_start), remember(clipped_end)
             edges.append((start, end))
             balance[start] -= 1
             balance[end] += 1
@@ -162,14 +173,14 @@ def _clip_strip(rings, west, east):
         if vertices and flow + balance[vertices[-1]] != 0:
             raise ValueError("unclosed polygon boundary along the antimeridian")
 
-    shells = []
-    holes = []
-    for ring in _trace_rings(edges):
-        area = _signed_area_twice(ring)
+    shells: list[list[list[_XY]]] = []
+    holes: list[list[_XY]] = []
+    for boundary in _trace_rings(edges):
+        area = _signed_area_twice(boundary)
         if area > 0:
-            shells.append([ring])
+            shells.append([boundary])
         elif area < 0:
-            holes.append(ring)
+            holes.append(boundary)
         else:
             raise ValueError("antimeridian cutting produced a degenerate ring")
     for hole in holes:
@@ -180,7 +191,7 @@ def _clip_strip(rings, west, east):
     return [[[positions[xy] for xy in ring] for ring in polygon] for polygon in shells]
 
 
-def _clockwise_turn(start, vertex, end):
+def _clockwise_turn(start: _XY, vertex: _XY, end: _XY) -> tuple[int, Fraction | int]:
     """ Order outgoing rays clockwise from the reversed incoming ray. """
     ax, ay = start[0] - vertex[0], start[1] - vertex[1]
     bx, by = end[0] - vertex[0], end[1] - vertex[1]
@@ -191,8 +202,8 @@ def _clockwise_turn(start, vertex, end):
     return (1 if cross > 0 else 3, -dot / cross)
 
 
-def _trace_rings(edges):
-    outgoing = defaultdict(list)
+def _trace_rings(edges: Sequence[_Edge]) -> Iterator[list[_XY]]:
+    outgoing: defaultdict[_XY, list[int]] = defaultdict(list)
     for index, (start, _) in enumerate(edges):
         outgoing[start].append(index)
 
@@ -232,13 +243,13 @@ def _trace_rings(edges):
             index = successors[index]
 
 
-def _wrap_polygons(polygons, offset):
-    exact_vertices = {}
+def _wrap_polygons(polygons: Sequence[_Polygon], offset: int) -> list[PolygonCoordinates]:
+    exact_vertices: dict[tuple[float, ...], _Position] = {}
 
-    def as_number(value):
+    def as_number(value: Fraction) -> float:
         return int(value) if value.denominator == 1 else float(value)
 
-    def wrap(point):
+    def wrap(point: _Position) -> tuple[float, ...]:
         result = tuple(map(as_number, _shift(point, -offset)))
         if exact_vertices.setdefault(result[:2], point[:2]) != point[:2]:
             raise ValueError("distinct polygon vertices collapse at floating-point precision")
