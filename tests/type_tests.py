@@ -134,6 +134,24 @@ class GeometryCompatibilityTests(unittest.TestCase):
 
 class FuncTests(unittest.TestCase):
 
+    def test_transforms_handle_unlocated_feature(self):
+        feature = pico.Feature(None, None, id=7, crs=pico.DEFAULTCRS)
+
+        def unexpected(_):
+            self.fail("An unlocated feature has no geometry to transform")
+
+        self.assertEqual(feature.transform(unexpected), feature)
+        self.assertEqual(feature.map_geometry(unexpected), feature)
+        self.assertEqual(pico.antimeridian.antimeridian_cut(feature), feature)
+
+        result = pico.GeoJSON(feature).map_features(
+            lambda member: member.map_properties(lambda _: {"kind": "park"})
+        )
+        self.assertEqual(result.raw, pico.Feature(None, {"kind": "park"}, id=7, crs=pico.DEFAULTCRS))
+
+        located = pico.Feature(pico.Point((1, 2)), None, id=7, crs=pico.DEFAULTCRS)
+        self.assertEqual(located.map_geometry(lambda _: None), feature)
+
     def test_point_transform(self):
         def shift1(cx):
             return (cx[0]+1, cx[1]+1)

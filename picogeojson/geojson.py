@@ -47,8 +47,7 @@ class GeoJSON:
             return (
                 (geometry_type is None or
                  cast(object, type(feature.geometry)) == geometry_type.__name__) and
-                (properties is None or
-                 propmatch(cast(Mapping[str, object], feature.properties), properties))
+                (properties is None or propmatch(feature.properties, properties))
             )
         return self.after(cast(Callable[[GeoJSONValue], GeoJSONValue], func), matches)
 
@@ -74,10 +73,11 @@ class GeoJSON:
             obj = objs.pop()
             if type(obj).__name__ == "Feature":
                 feature = cast(Feature, obj)
-                typematch = (geometry_type is None) or \
-                        (type(feature.geometry).__name__ == geometry_type.__name__)
-                if typematch and (properties is None or
-                                  propmatch(cast(Mapping[str, object], feature.properties), properties)):
+                typematch = geometry_type is None or (
+                    feature.geometry is not None and
+                    type(feature.geometry).__name__ == geometry_type.__name__
+                )
+                if typematch and (properties is None or propmatch(feature.properties, properties)):
                     yield feature
             elif type(obj).__name__ == "FeatureCollection":
                 for feat in cast(FeatureCollection, obj).features:
@@ -107,6 +107,8 @@ class GeoJSON:
     def multipolygons(self) -> Iterator[MultiPolygon]:
         return self._geometry_getter(MultiPolygon)
 
-def propmatch(testing: Mapping[str, object], required: Mapping[str, object]) -> bool:
+def propmatch(testing: Mapping[str, object] | None, required: Mapping[str, object]) -> bool:
+    if testing is None:
+        return not required
     return all(k in testing for k in required) and \
            all(testing[k] == v for k, v in required.items())

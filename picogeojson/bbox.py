@@ -29,7 +29,8 @@ def geom_bbox(geom: Geometry) -> list[float] | None:
     return _coordinate_bbox(geometry_type, cast(CoordinateGeometry, geom).coordinates)
 
 def feature_bbox(feature: Feature) -> list[float] | None:
-    return geom_bbox(feature.geometry)
+    geometry = feature.geometry
+    return geom_bbox(geometry) if geometry is not None else None
 
 def geometry_collection_bbox(coll: GeometryCollection) -> list[float] | None:
     return _combine_bboxes(map(geom_bbox, coll.geometries))
@@ -41,7 +42,8 @@ def geojson_bbox(data: Mapping[str, Any]) -> list[float] | None:
     """ Return the bounds of the coordinates in a serialised GeoJSON object. """
     geometry_type = data["type"]
     if geometry_type == "Feature":
-        return geojson_bbox(data["geometry"])
+        geometry = data["geometry"]
+        return geojson_bbox(geometry) if geometry is not None else None
     if geometry_type == "FeatureCollection":
         return _combine_bboxes(map(geojson_bbox, data["features"]))
     if geometry_type == "GeometryCollection":

@@ -203,27 +203,33 @@ Geometry: TypeAlias = CoordinateGeometry | GeometryCollection
 
 @dataclass(order=True, repr=False, slots=True)
 class Feature(After["Geometry | Feature"]):
-    geometry: Geometry
+    geometry: Geometry | None
     properties: Properties
     id: FeatureID = field(default=None, repr=False)
     crs: CRS | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        validators.is_geometry(self, None, self.geometry)
+        if self.geometry is not None:
+            validators.is_geometry(self, None, self.geometry)
 
     def after(self, func: Callable[[Geometry | Feature], _Result],
               cond: Callable[[Geometry | Feature], object] = true) -> Feature | _Result:
-        geometry = cast("Geometry", self.geometry.after(func, cond=cond))
+        geometry = self.geometry
+        if geometry is not None:
+            geometry = cast("Geometry | None", geometry.after(func, cond=cond))
         f = Feature(geometry, self.properties, id=self.id, crs=self.crs)
         return func(f) if cond(self) else f
 
     def transform(self, func: CoordinateTransform) -> Feature:
-        return Feature(self.geometry.transform(func), self.properties, self.id,
-                       self.crs)
+        geometry = self.geometry
+        return Feature(geometry.transform(func) if geometry is not None else None,
+                       self.properties, self.id, self.crs)
 
-    def map_geometry(self, func: Callable[[Geometry], Geometry]) -> Feature:
-        """ Return a new feature with *func* applied to its geometry. """
-        return Feature(func(self.geometry), self.properties, self.id, self.crs)
+    def map_geometry(self, func: Callable[[Geometry], Geometry | None]) -> Feature:
+        """ Return a new feature, applying *func* if it has a geometry. """
+        geometry = self.geometry
+        return Feature(func(geometry) if geometry is not None else None,
+                       self.properties, self.id, self.crs)
 
     def map_properties(self, func: Callable[[Properties], Properties]) -> Feature:
         """ Return a new feature with *func* applied to its properties. """

@@ -151,8 +151,9 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
         geometries = [antimeridian_cut(geom) for geom in obj.geometries]
         return GeometryCollection(geometries, obj.crs)
     elif isinstance(obj, Feature):
-        return Feature(antimeridian_cut(obj.geometry), obj.properties,
-                       obj.id, obj.crs)
+        geometry = obj.geometry
+        return Feature(antimeridian_cut(geometry) if geometry is not None else None,
+                       obj.properties, obj.id, obj.crs)
     elif isinstance(obj, FeatureCollection):
         return FeatureCollection([antimeridian_cut(f) for f in obj.features],
                                  obj.crs)

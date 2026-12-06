@@ -323,6 +323,33 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual(d.get("properties", {}).get("type", ""), "city")
         return
 
+    def test_feature_with_null_members_round_trips(self):
+        data = {"type": "Feature", "geometry": None, "properties": None, "id": "unlocated"}
+        feature = pico.fromstring(json.dumps(data)).raw
+        self.assertIsInstance(feature, pico.Feature)
+        self.assertIsNone(feature.geometry)
+        self.assertIsNone(feature.properties)
+        self.assertIsNone(bbox.feature_bbox(feature))
+        self.assertEqual(json.loads(pico.tostring(feature)), data)
+
+    def test_feature_collection_bbox_uses_only_located_features(self):
+        unlocated = {"type": "Feature", "geometry": None, "properties": {}}
+        located = {"type": "Feature", "geometry": {"type": "Point", "coordinates": [3, 7]},
+                   "properties": None}
+        for features, expected_bbox in (([unlocated], None), ([unlocated, located], [3, 7, 3, 7])):
+            with self.subTest(features=features):
+                result = pico.fromdict({"type": "FeatureCollection", "features": features})
+                collection = result.raw
+                self.assertCountEqual(result.extract_features(), collection.features)
+                self.assertEqual(list(result.extract_features(pico.Point)), list(collection.features[1:]))
+                self.assertEqual(bbox.feature_collection_bbox(collection), expected_bbox)
+                data = pico.todict(collection)
+                self.assertEqual(data["features"], features)
+                if expected_bbox is None:
+                    self.assertNotIn("bbox", data)
+                else:
+                    self.assertEqual(data["bbox"], expected_bbox)
+
     def test_serialize_featurecollection(self):
         collection = pico.FeatureCollection(
                 [pico.Feature(pico.Point((7,3), None), {"type": "city"}, None, None),

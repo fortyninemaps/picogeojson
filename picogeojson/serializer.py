@@ -110,8 +110,9 @@ class Serializer:
                 data["bbox"] = bb
 
     def feature_asdict(self, feature: Feature, root: bool = True) -> dict[str, Any]:
+        geometry = feature.geometry
         d: dict[str, Any] = {"type": "Feature",
-             "geometry": self.geojson_asdict(feature.geometry, root=False),
+             "geometry": self.geojson_asdict(geometry, root=False) if geometry is not None else None,
              "properties": feature.properties}
 
         if feature.id is not None:

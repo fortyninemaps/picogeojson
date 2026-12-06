@@ -100,7 +100,8 @@ class Deserializer:
 
     def _parseFeature(self, o: Mapping[str, Any]) -> Feature:
         crs = o.get("crs", self.defaultcrs)
-        geom = cast(Geometry, self._deserialize(o["geometry"]))
+        geometry = o["geometry"]
+        geom = cast(Geometry, self._deserialize(geometry)) if geometry is not None else None
         prop = o["properties"]
         fid = o.get("id", None)
         return Feature(geom, prop, fid, crs)

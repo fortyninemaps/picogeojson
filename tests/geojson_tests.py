@@ -175,6 +175,20 @@ class GeoJSONTests(unittest.TestCase):
         for f in result.extract_features(properties={"style": "kolsch"}):
             self.assertTrue(isinstance(f.geometry, MultiPoint))
 
+    def test_property_filters_handle_null_properties(self):
+        park = Feature(Point((1, 2)), {"kind": "park"})
+        missing = Feature(Point((2, 3)), None)
+        null_kind = Feature(Point((3, 4)), {"kind": None})
+        result = GeoJSON(FeatureCollection([park, missing, null_kind]))
+
+        self.assertEqual(list(result.extract_features(properties={"kind": "park"})), [park])
+        self.assertEqual(list(result.extract_features(properties={"kind": None})), [null_kind])
+        self.assertCountEqual(result.extract_features(properties={}), [park, missing, null_kind])
+
+        updated = result.map_features(lambda feature: feature.map_properties(lambda _: {"edited": True}),
+                                      properties={"kind": "park"})
+        self.assertEqual(updated.raw.features, [Feature(park.geometry, {"edited": True}), missing, null_kind])
+
     def test_map_geometries(self):
         m = GeoJSON(
                 GeometryCollection([
