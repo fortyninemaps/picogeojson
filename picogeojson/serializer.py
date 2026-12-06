@@ -2,9 +2,8 @@ import ujson
 
 from .types import GeometryCollection, Feature, FeatureCollection
 
-from .antimeridian import antimeridian_cut
-from .bbox import (geom_bbox, geometry_collection_bbox,
-                   feature_bbox, feature_collection_bbox)
+from .antimeridian import antimeridian_cut, _split_line
+from .bbox import geojson_bbox
 
 from .funcs import identity
 
@@ -52,36 +51,51 @@ class Serializer(object):
         return ujson.dumps(self.geojson_asdict(geom), indent=0)
 
     def geojson_asdict(self, geom, root=True):
-
         if isinstance(geom, Feature):
-            return self.feature_asdict(geom, root=True)
+            return self.feature_asdict(geom)
+        if isinstance(geom, GeometryCollection):
+            return self.geometry_collection_asdict(geom)
+        if isinstance(geom, FeatureCollection):
+            return self.feature_collection_asdict(geom)
 
-        elif isinstance(geom, GeometryCollection):
-            return self.geometry_collection_asdict(geom, root=True)
+        geometry_type = type(geom).__name__
+        if self.antimeridian_cutting and geometry_type == "LineString":
+            parts = self._prepare_line_parts(geom.coordinates)
+            if len(parts) == 1:
+                coordinates = parts[0]
+            else:
+                geometry_type = "MultiLineString"
+                coordinates = parts
+        elif self.antimeridian_cutting and geometry_type == "MultiLineString":
+            coordinates = [part for line in geom.coordinates
+                           for part in self._prepare_line_parts(line)]
+        else:
+            if self.antimeridian_cutting and geometry_type in ("Polygon", "MultiPolygon"):
+                geom = antimeridian_cut(geom)
+                geometry_type = type(geom).__name__
+            coordinates = self.prepare_coords(geom.coordinates)
 
-        elif isinstance(geom, FeatureCollection):
-            return self.feature_collection_asdict(geom, root=True)
+        d = {"type": geometry_type, "coordinates": coordinates}
+        self._add_bbox(d, root)
+        if root and self.write_crs and (geom.crs is not None):
+            d["crs"] = geom.crs
+        return d
 
-        else:   # bare single geometry
+    def _prepare_line_parts(self, coordinates):
+        parts = [self.prepare_coords(part) for part in _split_line(coordinates)]
+        if len(parts) == 1 or self.prepare_coords is identity:
+            return parts
 
-            if self.antimeridian_cutting:
-                if type(geom).__name__ in ("LineString", "Polygon",
-                                           "MultiLineString", "MultiPolygon",
-                                           "GeometryCollection", "Feature",
-                                           "FeatureCollection"):
-                    geom = antimeridian_cut(geom)
+        # Rounding can collapse a short fragment at the seam.
+        noncollapsed = [part for part in parts if any(p != part[0] for p in part[1:])]
+        # Keep one fragment if the whole source line rounds to a single point.
+        return noncollapsed or parts[:1]
 
-            d = {"type": type(geom).__name__,
-                 "coordinates": self.prepare_coords(geom.coordinates)}
-
-            if root and self.write_bbox:
-                bb = geom_bbox(geom)
-                if bb is not None:
-                    d["bbox"] = self.prepare_coords(bb)
-
-            if root and self.write_crs and (geom.crs is not None):
-                d["crs"] = geom.crs
-            return d
+    def _add_bbox(self, data, root):
+        if root and self.write_bbox:
+            bb = geojson_bbox(data)
+            if bb is not None:
+                data["bbox"] = bb
 
     def feature_asdict(self, feature: Feature, root: bool=True):
         d = {"type": "Feature",
@@ -91,11 +105,7 @@ class Serializer(object):
         if feature.id is not None:
             d["id"] = feature.id
 
-        if root and self.write_bbox:
-            bb = feature_bbox(feature)
-            if bb is not None:
-                d["bbox"] = bb
-
+        self._add_bbox(d, root)
         if root and self.write_crs and (feature.crs is not None):
             d["crs"] = feature.crs
         return d
@@ -105,11 +115,7 @@ class Serializer(object):
              "geometries": [self.geojson_asdict(g, root=False)
                             for g in coll.geometries]}
 
-        if root and self.write_bbox:
-            bb = geometry_collection_bbox(coll)
-            if bb is not None:
-                d["bbox"] = bb
-
+        self._add_bbox(d, root)
         if root and self.write_crs and (coll.crs is not None):
             d["crs"] = coll.crs
         return d
@@ -118,11 +124,7 @@ class Serializer(object):
         d = {"type": "FeatureCollection",
              "features": [self.feature_asdict(f, root=False) for f in coll.features]}
 
-        if self.write_bbox:
-            bb = feature_collection_bbox(coll)
-            if bb is not None:
-                d["bbox"] = bb
-
+        self._add_bbox(d, root=True)
         if root and self.write_crs and (coll.crs is not None):
             d["crs"] = coll.crs
         return d

@@ -410,8 +410,8 @@ class AntimerdianTests(unittest.TestCase):
     def test_linestring_split(self):
         coords = [(172, 34), (178, 36), (-179, 37), (-177, 39)]
         # The dateline is two thirds of the way from (178, 36) to (-179, 37).
-        east = (180, 36.66666667)
-        west = (-179.99999999, 36.66666667)
+        east = (180, 36 + 2 / 3)
+        west = (-180, 36 + 2 / 3)
         for path, end, start in [(coords, east, west), (coords[::-1], west, east)]:
             with self.subTest(path=path):
                 res = pico.antimeridian.antimeridian_cut(pico.LineString(path))
@@ -419,6 +419,63 @@ class AntimerdianTests(unittest.TestCase):
                 self.assertEqual(len(res.coordinates), 2)
                 self.assertEqual(res.coordinates[0][-1], end)
                 self.assertEqual(res.coordinates[1][0], start)
+
+    def test_linestring_at_dateline(self):
+        cases = [
+            ([(180, 0), (-180, 10)], [[(180, 0), (180, 10)]]),
+            ([(170, 0), (-180, 10)], [[(170, 0), (180, 10)]]),
+            ([(180, 0), (-180, 1), (-170, 10)], [[(-180, 0), (-180, 1), (-170, 10)]]),
+            ([(170, 0), (-180, 10), (170, 20)], [[(170, 0), (180, 10), (170, 20)]]),
+            ([(170, 0), (-180, 10), (180, 15), (-170, 20)],
+             [[(170, 0), (180, 10), (180, 15)], [(-180, 15), (-170, 20)]]),
+        ]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                line = pico.LineString(path, crs=DEFAULTCRS)
+                result = pico.antimeridian.antimeridian_cut(line)
+                if len(expected) == 1:
+                    self.assertIsInstance(result, pico.LineString)
+                    self.assertEqual(result.coordinates, expected[0])
+                else:
+                    self.assertIsInstance(result, pico.MultiLineString)
+                    self.assertEqual(result.coordinates, expected)
+                self.assertEqual(result.crs, DEFAULTCRS)
+                self.assertEqual(pico.antimeridian.antimeridian_cut(result), result)
+                self.assertEqual(line.coordinates, path)
+
+    def test_linestring_split_3d_bbox(self):
+        line = pico.LineString([(170, 0.125, 10.125), (-175, 30.125, 40.125)])
+        feature = pico.Feature(line, {})
+        objects = [line, feature, pico.GeometryCollection([line]),
+                   pico.FeatureCollection([feature])]
+        expected_coordinates = [
+            [[170, 0.1, 10.1], [180, 20.1, 30.1]],
+            [[-180, 20.1, 30.1], [-175, 30.1, 40.1]],
+        ]
+        for obj in objects:
+            with self.subTest(obj=type(obj).__name__):
+                data = json.loads(pico.tostring(obj, precision=1))
+                self.assertEqual(data["bbox"], [-180, 0.1, 10.1, 180, 30.1, 40.1])
+                if isinstance(obj, pico.FeatureCollection):
+                    data = data["features"][0]["geometry"]
+                elif isinstance(obj, pico.GeometryCollection):
+                    data = data["geometries"][0]
+                elif isinstance(obj, pico.Feature):
+                    data = data["geometry"]
+                self.assertEqual(data["coordinates"], expected_coordinates)
+
+    def test_rounded_dateline_fragment_collapses(self):
+        path = [(170, 0), (-179.99999999, 30)]
+        expected = [[170, 0], [180, 30]]
+        line = pico.todict(pico.LineString(path), precision=6)
+        self.assertEqual(line["type"], "LineString")
+        self.assertEqual(line["coordinates"], expected)
+        self.assertEqual(line["bbox"], [170, 0, 180, 30])
+
+        other_path = [(10, 20), (10, 30)]
+        multi = pico.todict(pico.MultiLineString([path, other_path]), precision=6)
+        self.assertEqual(multi["type"], "MultiLineString")
+        self.assertEqual(multi["coordinates"], [expected, [[10, 20], [10, 30]]])
 
     def test_polygon_split(self):
         res = pico.antimeridian.antimeridian_cut(
@@ -518,12 +575,12 @@ class BboxTests(unittest.TestCase):
 
     def test_geometrycollection_bbox_some_empty(self):
         collection = pico.GeometryCollection(
-                            [pico.Point((3, 4), None),
-                             pico.Point((5, 6), None),
-                             pico.GeometryCollection([], None)],
+                            [pico.GeometryCollection([], None),
+                             pico.Point((3, 4), None),
+                             pico.Point((5, 6, 7), None)],
                             DEFAULTCRS)
         bbx = bbox.geom_bbox(collection)
-        self.assertEqual(bbx, [3, 4, 5, 6])
+        self.assertEqual(bbx, [3, 4, 7, 5, 6, 7])
 
     def test_geometrycollection_bbox_3(self):
         collection = pico.GeometryCollection(

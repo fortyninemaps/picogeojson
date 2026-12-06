@@ -96,6 +96,53 @@ def _crosses_antimeridian(coordinates):
             return True
     return False
 
+def _seam_towards(seam, longitude):
+    return -seam if _seg_crosses(seam, longitude) else seam
+
+def _split_line(coordinates):
+    """ Split a line with longitudes in [-180, 180] into continuous parts. """
+    if not _crosses_antimeridian(coordinates) or any(abs(p[0]) > 180 for p in coordinates):
+        return [coordinates]
+
+    start = coordinates[0]
+    part = [start]
+    parts = []
+    leading_seam = abs(start[0]) == 180
+
+    for end in coordinates[1:]:
+        if abs(end[0]) == 180:
+            # A run along the seam stays on the side from which it arrived.
+            seam = (part[-1][0] if abs(start[0]) == 180
+                    else _seam_towards(end[0], start[0]))
+            part.append(end if end[0] == seam else (seam, *end[1:]))
+        elif abs(start[0]) == 180:
+            seam = _seam_towards(start[0], end[0])
+            if part[-1][0] != seam:
+                if leading_seam:
+                    # There is no arrival side, so use the departure side.
+                    part = [(seam, *position[1:]) for position in part]
+                else:
+                    parts.append(part)
+                    part = [(seam, *start[1:])]
+            part.append(end)
+            leading_seam = False
+        elif _seg_crosses(start[0], end[0]):
+            seam = 180 if start[0] > 0 else -180
+            to_seam = abs(seam - start[0])
+            from_seam = abs(-seam - end[0])
+            span = to_seam + from_seam
+            crossing = tuple((from_seam * a + to_seam * b) / span
+                             for a, b in zip(start[1:], end[1:]))
+            part.append((seam, *crossing))
+            parts.append(part)
+            part = [(-seam, *crossing), end]
+        else:
+            part.append(end)
+        start = end
+
+    parts.append(part)
+    return parts
+
 def antimeridian_cut(obj):
     """ Given a multiple vertex GeoJSON object, *antimeridian_cut* splits the
     object wherever it crosses the antimeridian. If a split occurs, the return
@@ -111,14 +158,16 @@ def antimeridian_cut(obj):
         Feature             Feature
         FeatureCollection   FeatureCollection
 
-    If no split is required, the original argument is returned.
+    A line that touches or follows the antimeridian may have its seam
+    longitudes normalised without changing geometry type.
     """
     if isinstance(obj, LineString):
-        if _crosses_antimeridian(obj.coordinates):
-            parts = _split_coordinate_string(obj.coordinates)
+        parts = _split_line(obj.coordinates)
+        if len(parts) > 1:
             return MultiLineString(parts, obj.crs)
-        else:
-            return obj
+        if parts[0] is not obj.coordinates:
+            return LineString(parts[0], obj.crs)
+        return obj
     elif isinstance(obj, Polygon):
         if _crosses_antimeridian(obj.coordinates[0]):
             outer_rings = _split_ring(obj.coordinates[0])
@@ -138,12 +187,7 @@ def antimeridian_cut(obj):
         else:
             return obj
     elif isinstance(obj, MultiLineString):
-        parts = []
-        for ls in obj.coordinates:
-            if _crosses_antimeridian(ls):
-                parts.extend(_split_coordinate_string(ls))
-            else:
-                parts.append(ls)
+        parts = [part for line in obj.coordinates for part in _split_line(line)]
         return MultiLineString(parts, obj.crs)
     elif isinstance(obj, MultiPolygon):
         parts = [antimeridian_cut(Polygon(c)) for c in obj.coordinates]
