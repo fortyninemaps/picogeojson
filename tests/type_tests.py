@@ -270,7 +270,7 @@ class FuncTests(unittest.TestCase):
             pico.Feature(pico.Polygon([[(0, 0), (1, 1), (0, 2), (0, 0)]]), {}),
             pico.Feature(pico.Polygon([[(0, 0), (2, 2), (0, 4), (0, 0)]]), {}),
             pico.Feature(pico.Polygon([[(0, 0), (-1, -1), (0, -2), (0, 0)]]), {})
-        ])
+        ], crs=pico.DEFAULTCRS)
 
         def to_linestring(feature):
             return pico.Feature(pico.LineString(feature.geometry.coordinates[0]), {"converted": True})
@@ -279,15 +279,17 @@ class FuncTests(unittest.TestCase):
             pico.Feature(pico.LineString([(0, 0), (1, 1), (0, 2), (0, 0)]), {"converted": True}),
             pico.Feature(pico.LineString([(0, 0), (2, 2), (0, 4), (0, 0)]), {"converted": True}),
             pico.Feature(pico.LineString([(0, 0), (-1, -1), (0, -2), (0, 0)]), {"converted": True})
-        ])
+        ], crs=pico.DEFAULTCRS)
 
-        self.assertEqual(fc.map(to_linestring), expected)
+        actual = fc.map(to_linestring)
+        self.assertEqual(actual.crs, expected.crs)
+        self.assertEqual(actual.features, expected.features)
 
     def test_featurecollection_flatmap(self):
-        gc = pico.FeatureCollection([
+        fc = pico.FeatureCollection([
             pico.Feature(pico.MultiPoint([(0, 0), (1, 1), (0, 2), (0, 0)]), {"group": 1}),
             pico.Feature(pico.MultiPoint([(0, 0), (2, 2), (0, 4), (0, 0)]), {"group": 2})
-        ])
+        ], crs=pico.DEFAULTCRS)
 
         def to_points(feature):
             return pico.FeatureCollection(
@@ -300,9 +302,11 @@ class FuncTests(unittest.TestCase):
             pico.Feature(pico.Point((0, 2)), {"group": 1}), pico.Feature(pico.Point((0, 0)), {"group": 1}),
             pico.Feature(pico.Point((0, 0)), {"group": 2}), pico.Feature(pico.Point((2, 2)), {"group": 2}),
             pico.Feature(pico.Point((0, 4)), {"group": 2}), pico.Feature(pico.Point((0, 0)), {"group": 2})
-        ])
+        ], crs=pico.DEFAULTCRS)
 
-        self.assertEqual(gc.flatmap(to_points), expected)
+        actual = fc.flatmap(to_points)
+        self.assertEqual(actual.crs, expected.crs)
+        self.assertEqual(actual.features, expected.features)
 
 class AfterTests(unittest.TestCase):
 

@@ -259,13 +259,13 @@ class FeatureCollection(After["GeoJSONValue"]):
 
     def map(self, func: Callable[[Feature], Feature]) -> FeatureCollection:
         """ Apply *func* to each member. """
-        return FeatureCollection(list(map(func, self.features)))
+        return FeatureCollection(list(map(func, self.features)), crs=self.crs)
 
     def flatmap(self, func: Callable[[Feature], FeatureCollection]) -> FeatureCollection:
         """ Apply *func* to each member and concatenate the resulting features. """
         features = [feature for feat in self.features
                             for feature in func(feat).features]
-        return FeatureCollection(features)
+        return FeatureCollection(features, crs=self.crs)
 
 
 GeoJSONValue: TypeAlias = Geometry | Feature | FeatureCollection
