@@ -7,10 +7,10 @@
 
 *picogeojson* is a Python library for reading, writing, and working with
 GeoJSON. It emphasizes standard compliance ([RFC
-7946](https://tools.ietf.org/html/rfc7946)) and ergonomics. It is a pure-Python
-module for ease of installation and distribution.
+7946](https://tools.ietf.org/html/rfc7946)) and ergonomics.
 
-Requires Python 3.10 or later.
+Requires CPython 3.10 or later and uses [orjson](https://pypi.org/project/orjson/)
+to encode and decode GeoJSON.
 
 ## Encoding and Decoding
 
@@ -30,6 +30,9 @@ picogeojson.tostring(
 )
 # -> {"coordinates": [1.0, 3.0], "type": "Point"}'
 ```
+
+JSON files are read and written as UTF-8. Integers outside orjson's 64-bit
+range may lose precision when read, and serializing them raises `TypeError`.
 
 All of the serialization functions accept the following options:
 
@@ -138,20 +141,3 @@ merged_points = picogeojson.merge(points)
 split_points = picogeojson.burst(merged_points)
 # -> [Point((1, 2)), Point((3, 4)), Point((5, 6))]
 ```
-
-## Performance
-
-*The following benchmarks are old and likely inaccurate.*
-
-*picogeojson* relies on [ujson](https://pypi.org/project/ujson/).
-
-The read benchmark involves reading a list of earthquake features. The write
-benchmark involves serializing the continent of Australia.
-
-|Module      |Read   |Write  |
-|------------|-------|-------|
-|json        |1.49   |2.00   |
-|geojson     |6.74   |same   |
-|picogeojson |1.63   |0.31\* |
-
-\*antimeridian cutting and polygon winding check set to `False`

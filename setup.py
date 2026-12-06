@@ -12,7 +12,7 @@ setup(
         author_email="natw@fortyninemaps.com",
         license="MIT",
         python_requires=">=3.10",
-        install_requires = ["ujson>=4.1"],
+        install_requires=["orjson>=3.10"],
         classifiers=[
             'Development Status :: 5 - Production/Stable',
             'Topic :: Scientific/Engineering :: GIS',
@@ -21,6 +21,7 @@ setup(
             'Programming Language :: Python :: 3',
             'Programming Language :: Python :: 3 :: Only',
             'Programming Language :: Python :: 3.10',
+            'Programming Language :: Python :: Implementation :: CPython',
             'Typing :: Typed',
             ],
         keywords="minimal geojson",
@@ -33,9 +34,10 @@ picogeojson
 
 |Build Status| |Coverage Status|
 
-Straightforward and compliant GeoJSON parsing and serialization with
-zero dependencies. Easily ingest or output GeoJSON adhering to `RFC
-7946 <https://tools.ietf.org/html/rfc7946>`__.
+Straightforward GeoJSON parsing and serialization adhering to `RFC
+7946 <https://tools.ietf.org/html/rfc7946>`__. Requires CPython 3.10 or
+later and uses `orjson <https://pypi.org/project/orjson/>`__ to encode and
+decode GeoJSON.
 
 Usage
 -----
@@ -108,30 +110,6 @@ external rings and clockwise for internal rings
 dateline into multipart objects, for easier processing
 (``antimeridian_cutting``) - control whether a ``bbox`` member is
 computed and added to the JSON output (``write_bbox``)
-
-*picogeojson* will leverage
-`ujson <https://pypi.python.org/pypi/ujson>`__ as a backend if it is
-installed. Otherwise, it uses Python's built-in ``json`` module.
-
-Performance
------------
-
-The read benchmark involves reading a list of earthquake features. The
-write benchmark involves serializing the continent of Australia.
-
-+---------------------+--------+----------+
-| Module              | Read   | Write    |
-+=====================+========+==========+
-| json                | 1.49   | 2.00     |
-+---------------------+--------+----------+
-| geojson             | 6.74   | same     |
-+---------------------+--------+----------+
-| picogeojson         | 1.84   | same\*   |
-+---------------------+--------+----------+
-| picogeojson+ujson   | 1.63   | 0.31\*   |
-+---------------------+--------+----------+
-
-\*antimeridian cutting and polygon winding check set to ``False``
 
 This is a standalone Python package extracted from the
 `Karta <https://karta.fortyninemaps.com>`__ ``geojson`` submodule.

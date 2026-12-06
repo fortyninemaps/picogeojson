@@ -1,8 +1,9 @@
 import copy
 from collections.abc import Mapping
-from typing import Any, IO, TypeAlias, cast
+from os import PathLike
+from typing import Any, TypeAlias, cast
 
-import ujson
+import orjson
 
 from .types import (Point, LineString, Polygon,
                     MultiPoint, MultiLineString, MultiPolygon,
@@ -46,17 +47,16 @@ class Deserializer:
             return self.fromfile(f)
 
     def fromstring(self, s: str | bytes) -> GeoJSON:
-        # ujson accepts both forms, including when the caller has a union type.
-        return self.deserialize(ujson.loads(cast(str, s)))
+        return self.deserialize(orjson.loads(s))
 
     def fromfile(self, f: _Source) -> GeoJSON:
         if hasattr(f, 'read'):
-            return self.deserialize(ujson.load(cast(IO[Any], f)))
-        elif hasattr(f, 'open'):
-            with cast(ReadablePath, f).open() as stream:
-                return self.deserialize(ujson.load(cast(IO[Any], stream)))
-        with open(cast(FilePath, f)) as stream:
-            return self.deserialize(ujson.load(stream))
+            return self.fromstring(cast(Readable, f).read())
+        if isinstance(f, (str, bytes, PathLike, int)):
+            with open(f, "rb") as stream:
+                return self.fromstring(stream.read())
+        with cast(ReadablePath, f).open() as stream:
+            return self.fromstring(stream.read())
 
     def _parsePoint(self, d: Mapping[str, Any], crs: CRS | None) -> Point:
         return Point(d["coordinates"], crs)

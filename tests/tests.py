@@ -3,6 +3,7 @@ import io
 import os
 import pathlib
 import unittest
+from decimal import Decimal
 from tempfile import TemporaryDirectory
 
 import picogeojson as pico
@@ -227,6 +228,24 @@ class SerializerTests(unittest.TestCase):
         f.close()
         self.assertEqual(tuple(pt.coordinates), tuple(pt2.coordinates))
         self.assertEqual(pt.crs, pt2.crs)
+
+    def test_unicode_feature_round_trips_as_text_and_utf8(self):
+        feature = pico.Feature(None, {"name": "Québec"}, crs=DEFAULTCRS)
+        text = pico.tostring(feature)
+        self.assertIsInstance(text, str)
+        self.assertEqual(pico.fromstring(text).raw, feature)
+        self.assertEqual(pico.fromstring(text.encode("utf-8")).raw, feature)
+        self.assertEqual(pico.fromfile(io.BytesIO(text.encode("utf-8"))).raw, feature)
+
+        with TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "feature.json"
+            pico.tofile(feature, path)
+            self.assertEqual(path.read_bytes(), text.encode("utf-8"))
+            self.assertEqual(pico.fromfile(path).raw, feature)
+
+    def test_serialize_decimal_coordinates(self):
+        point = pico.Point((Decimal("1.25"), Decimal("2.5")))
+        self.assertEqual(json.loads(pico.tostring(point))["coordinates"], [1.25, 2.5])
 
     def test_tofile_preserves_existing_file_on_serialisation_error(self):
         feature = pico.Feature(pico.Point((1, 2)), {"value": object()})

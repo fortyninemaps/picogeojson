@@ -1,8 +1,10 @@
 from collections.abc import Callable, Iterable
+from decimal import Decimal
 from fractions import Fraction
+from os import PathLike
 from typing import Any, SupportsRound, TypeAlias, TypeVar, cast, overload
 
-import ujson
+import orjson
 
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Writable, WritablePath)
@@ -20,6 +22,13 @@ from .validators import validate_coordinates
 
 _Destination: TypeAlias = FilePath | Writable | WritablePath
 _T = TypeVar("_T")
+
+
+def _encode_decimal(value: object) -> float:
+    if isinstance(value, Decimal):
+        return float(value)
+    raise TypeError
+
 
 serializer_args = """
     Parameters
@@ -67,7 +76,7 @@ class Serializer:
         return
 
     def __call__(self, geom: GeoJSONValue) -> str:
-        return ujson.dumps(self.geojson_asdict(geom), indent=0)
+        return orjson.dumps(self.geojson_asdict(geom), default=_encode_decimal).decode("utf-8")
 
     def geojson_asdict(self, geom: GeoJSONValue, root: bool = True) -> dict[str, Any]:
         if isinstance(geom, Feature):
@@ -222,11 +231,11 @@ def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool | 
                     write_crs=write_crs, precision=precision)
     if hasattr(f, "write"):
         cast(Writable, f).write(data)
-    elif hasattr(f, "open"):
-        with cast(WritablePath, f).open("w") as fobj:
+    elif isinstance(f, (str, bytes, PathLike, int)):
+        with open(f, "w", encoding="utf-8") as fobj:
             fobj.write(data)
     else:
-        with open(cast(FilePath, f), "w") as fobj:
+        with cast(WritablePath, f).open("w") as fobj:
             fobj.write(data)
 
 
