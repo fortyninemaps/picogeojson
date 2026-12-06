@@ -4,15 +4,16 @@ from typing import Any, SupportsRound, TypeAlias, TypeVar, cast, overload
 
 import ujson
 
-from ._typing import (Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
+from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Writable, WritablePath)
 from .antimeridian import antimeridian_cut, _split_line
 from .bbox import geojson_bbox
+from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
 from .polygon_clipping import _signed_area_twice
-from .types import (Feature, FeatureCollection, GeoJSONValue,
-                    GeometryCollection, LineString, MultiLineString,
+from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
+                    Geometry, GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
 from .validators import validate_coordinates
 
@@ -24,10 +25,11 @@ serializer_args = """
     Parameters
     ----------
     antimeridian_cutting
-        Indicates whether geometries spanning the dateline should be split,
-        possibly changing type in the process (e.g. LineString to
-        MultiLineString) (default True). A polygon that winds around a pole or
-        has an ambiguous cut raises ValueError when cutting is enabled.
+        None (default) cuts geometries spanning the dateline if they use CRS84
+        or the implicit GeoJSON default. True also raises ValueError for
+        unsupported CRSs. False disables cutting. A split can change the
+        geometry type. Cutting a polygon that winds around a pole or has an
+        ambiguous cut raises ValueError.
 
     write_bbox
         Attempt to write a `bbox` member (default True).
@@ -51,7 +53,7 @@ class Serializer:
         json_string = serializer(geom)
 
     {}"""
-    def __init__(self, antimeridian_cutting: bool = True, write_bbox: bool = True,
+    def __init__(self, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
                  write_crs: bool = False, precision: int | None = None) -> None:
         self.antimeridian_cutting = antimeridian_cutting
         self.write_bbox = write_bbox
@@ -74,22 +76,37 @@ class Serializer:
             return self.geometry_collection_asdict(geom)
         if isinstance(geom, FeatureCollection):
             return self.feature_collection_asdict(geom)
+        return self._coordinate_geometry_asdict(geom, root, geom.crs)
 
+    def _geometry_member_asdict(self, geom: Geometry, inherited_crs: CRS | None) -> dict[str, Any]:
+        if geom.crs is not None or inherited_crs is None:
+            return self.geojson_asdict(geom, root=False)
+        if isinstance(geom, GeometryCollection):
+            return self._geometry_collection_asdict(geom, root=True, crs=inherited_crs)
+        return self._coordinate_geometry_asdict(geom, root=False, crs=inherited_crs)
+
+    def _coordinate_geometry_asdict(self, geom: CoordinateGeometry, root: bool,
+                                    crs: CRS | None) -> dict[str, Any]:
+        cut = self.antimeridian_cutting
+        if cut is None:
+            cut = _supports_antimeridian_cutting(crs)
+        elif cut:
+            _require_antimeridian_cutting_crs(crs)
         original_type = geometry_type = type(geom).__name__
         validate_coordinates(geometry_type, geom.coordinates)
         coordinates: Coordinates
-        if self.antimeridian_cutting and geometry_type == "LineString":
+        if cut and geometry_type == "LineString":
             parts = self._prepare_line_parts(cast(LineString, geom).coordinates)
             if len(parts) == 1:
                 coordinates = parts[0]
             else:
                 geometry_type = "MultiLineString"
                 coordinates = parts
-        elif self.antimeridian_cutting and geometry_type == "MultiLineString":
+        elif cut and geometry_type == "MultiLineString":
             coordinates = [part for line in cast(MultiLineString, geom).coordinates
                            for part in self._prepare_line_parts(line)]
         else:
-            if self.antimeridian_cutting and geometry_type in ("Polygon", "MultiPolygon"):
+            if cut and geometry_type in ("Polygon", "MultiPolygon"):
                 geom = antimeridian_cut(cast(Polygon | MultiPolygon, geom))
                 geometry_type = type(geom).__name__
             coordinates = self.prepare_coords(geom.coordinates)
@@ -135,10 +152,15 @@ class Serializer:
                 data["bbox"] = bb
 
     def feature_asdict(self, feature: Feature, root: bool = True) -> dict[str, Any]:
+        return self._feature_asdict(feature, root, feature.crs)
+
+    def _feature_asdict(self, feature: Feature, root: bool, crs: CRS | None) -> dict[str, Any]:
         geometry = feature.geometry
-        d: dict[str, Any] = {"type": "Feature",
-             "geometry": self.geojson_asdict(geometry, root=False) if geometry is not None else None,
-             "properties": feature.properties}
+        d: dict[str, Any] = {
+            "type": "Feature",
+            "geometry": self._geometry_member_asdict(geometry, crs) if geometry is not None else None,
+            "properties": feature.properties,
+        }
 
         if feature.id is not None:
             d["id"] = feature.id
@@ -149,9 +171,12 @@ class Serializer:
         return d
 
     def geometry_collection_asdict(self, coll: GeometryCollection, root: bool = True) -> dict[str, Any]:
+        return self._geometry_collection_asdict(coll, root, coll.crs)
+
+    def _geometry_collection_asdict(self, coll: GeometryCollection, root: bool,
+                                    crs: CRS | None) -> dict[str, Any]:
         d: dict[str, Any] = {"type": "GeometryCollection",
-             "geometries": [self.geojson_asdict(g, root=False)
-                            for g in coll.geometries]}
+             "geometries": [self._geometry_member_asdict(g, crs) for g in coll.geometries]}
 
         self._add_bbox(d, root)
         if root and self.write_crs and (coll.crs is not None):
@@ -159,8 +184,12 @@ class Serializer:
         return d
 
     def feature_collection_asdict(self, coll: FeatureCollection, root: bool = True) -> dict[str, Any]:
-        d: dict[str, Any] = {"type": "FeatureCollection",
-             "features": [self.feature_asdict(f, root=False) for f in coll.features]}
+        features = [
+            self.feature_asdict(f, root=False) if f.crs is not None or coll.crs is None
+            else self._feature_asdict(f, root=False, crs=coll.crs)
+            for f in coll.features
+        ]
+        d: dict[str, Any] = {"type": "FeatureCollection", "features": features}
 
         self._add_bbox(d, root=True)
         if root and self.write_crs and (coll.crs is not None):
@@ -168,7 +197,7 @@ class Serializer:
         return d
 
 @docstring_insert(serializer_args)
-def todict(geom: GeoJSONValue, *, antimeridian_cutting: bool = True, write_bbox: bool = True,
+def todict(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
            write_crs: bool = False, precision: int | None = None) -> dict[str, Any]:
     """ Build a GeoJSON representation of *geom*.
     {} """
@@ -176,7 +205,7 @@ def todict(geom: GeoJSONValue, *, antimeridian_cutting: bool = True, write_bbox:
     return s.geojson_asdict(geom)
 
 @docstring_insert(serializer_args)
-def tostring(geom: GeoJSONValue, *, antimeridian_cutting: bool = True, write_bbox: bool = True,
+def tostring(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
              write_crs: bool = False, precision: int | None = None) -> str:
     """ Encode *geom* as GeoJSON.
     {} """
@@ -184,8 +213,9 @@ def tostring(geom: GeoJSONValue, *, antimeridian_cutting: bool = True, write_bbo
     return s(geom)
 
 @docstring_insert(serializer_args)
-def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool = True,
-           write_bbox: bool = True, write_crs: bool = False, precision: int | None = None) -> None:
+def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool | None = None,
+           write_bbox: bool = True, write_crs: bool = False,
+           precision: int | None = None) -> None:
     """ Write *geom* as GeoJSON.
     {} """
     data = tostring(geom, antimeridian_cutting=antimeridian_cutting, write_bbox=write_bbox,

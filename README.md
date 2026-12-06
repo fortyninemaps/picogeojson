@@ -33,8 +33,10 @@ picogeojson.tostring(
 
 All of the serialization functions accept the following options:
 
-**`antimeridian_cutting`**: *bool*: Cuts geometries at the 180th meridian so
-that they plot well on standard world maps.
+**`antimeridian_cutting`**: *bool | None*. The default (`None`) cuts geometries
+at the 180th meridian if they use a supported CRS (e.g. CRS84). `True` also
+raises `ValueError` for unsupported CRSs. `False` disables cutting for all
+geometries.
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 

@@ -182,6 +182,27 @@ class DeserializerTests(unittest.TestCase):
                         {"prop0": "value0", "prop1": {"this": "that"}})
         return
 
+    def test_parse_inherits_crs_before_using_default(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = {"type": "LineString", "coordinates": [[-100, 10], [100, 20]]}
+        feature = {
+            "type": "Feature", "properties": {},
+            "geometry": {"type": "GeometryCollection", "geometries": [line, {**line, "crs": DEFAULTCRS}]},
+        }
+        data = {"type": "FeatureCollection", "features": [feature]}
+        for result in (pico.fromdict({**data, "crs": projected}),
+                       pico.fromstring(json.dumps(data), defaultcrs=projected)):
+            parsed = result.raw.features[0]
+            self.assertEqual(parsed.crs, projected)
+            self.assertEqual(parsed.geometry.crs, projected)
+            inherited, explicit = parsed.geometry.geometries
+            self.assertEqual(inherited.crs, projected)
+            self.assertEqual(explicit.crs, DEFAULTCRS)
+            with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84"):
+                pico.todict(inherited, antimeridian_cutting=True)
+            self.assertEqual(pico.todict(inherited)["type"], "LineString")
+            self.assertEqual(pico.todict(explicit)["type"], "MultiLineString")
+
 class SerializerTests(unittest.TestCase):
 
     def setUp(self):
@@ -278,6 +299,83 @@ class SerializerTests(unittest.TestCase):
         d = json.loads(s)
         self.assertEqual(d["type"], "MultiPolygon")
         return
+
+    def test_antimeridian_cutting_requires_crs84(self):
+        path = [(-100, 10), (100, 20)]
+        ring = [(-100, 10), (100, 10), (100, 20), (-100, 20), (-100, 10)]
+        for crs in (
+            {"type": "name", "properties": {"name": "EPSG:3857"}},
+            {"type": "name", "properties": {"name": "EPSG:4326"}},
+            {},
+        ):
+            for geom in (pico.Point((0, 0), crs), pico.LineString([(0, 0), (1, 1)], crs),
+                         pico.LineString(path, crs), pico.MultiLineString([path], crs),
+                         pico.Polygon([ring], crs), pico.MultiPolygon([[ring]], crs)):
+                with self.subTest(crs=crs, geometry=type(geom).__name__):
+                    with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84"):
+                        pico.antimeridian.antimeridian_cut(geom)
+                    with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84"):
+                        pico.todict(geom, antimeridian_cutting=True)
+                    result = pico.todict(geom, antimeridian_cutting=False)
+                    self.assertEqual(result["type"], type(geom).__name__)
+                    self.assertEqual(result["coordinates"], geom.coordinates)
+                    self.assertEqual(pico.todict(geom), result)
+
+    def test_antimeridian_cutting_accepts_crs84(self):
+        names = ("urn:ogc:def:crs:OGC::CRS84", "OGC:CRS84", "https://www.opengis.net/def/crs/OGC/0/CRS84")
+        named_crs = [{"type": "name", "properties": {"name": name}} for name in names]
+        for crs in (None, DEFAULTCRS, *named_crs):
+            with self.subTest(crs=crs):
+                line = pico.LineString([(-100, 10), (100, 20)], crs)
+                self.assertIsInstance(pico.antimeridian.antimeridian_cut(line), pico.MultiLineString)
+                self.assertEqual(pico.todict(line, antimeridian_cutting=None)["type"], "MultiLineString")
+                self.assertEqual(pico.todict(line, antimeridian_cutting=True)["type"], "MultiLineString")
+                self.assertEqual(pico.todict(line, antimeridian_cutting=False)["type"], "LineString")
+
+    def test_automatic_cutting_is_default_across_writers(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = pico.LineString([(-100, 10), (100, 20)], crs=projected)
+        expected = pico.tostring(line, antimeridian_cutting=False)
+        self.assertEqual(Serializer()(line), expected)
+        self.assertEqual(pico.tostring(line), expected)
+        destination = io.StringIO()
+        pico.tofile(line, destination)
+        self.assertEqual(destination.getvalue(), expected)
+
+    def test_antimeridian_cutting_uses_enclosing_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = pico.LineString([(-100, 10), (100, 20)])
+        tagged = pico.LineString(line.coordinates, crs=DEFAULTCRS)
+        feature = pico.Feature(pico.GeometryCollection([line, tagged]), {}, id=1)
+        collection = pico.FeatureCollection([feature, pico.Feature(line, {})], crs=projected)
+        for write_crs in (False, True):
+            with self.subTest(write_crs=write_crs):
+                with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84.*EPSG:3857"):
+                    pico.todict(collection, write_crs=write_crs, antimeridian_cutting=True)
+                data = pico.todict(collection, write_crs=write_crs)
+                nested, sibling = data["features"]
+                inherited, explicit = nested["geometry"]["geometries"]
+                self.assertEqual(inherited["type"], "LineString")
+                self.assertEqual(inherited["coordinates"], line.coordinates)
+                self.assertEqual(explicit["type"], "MultiLineString")
+                self.assertEqual(sibling["geometry"]["type"], "LineString")
+
+        with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84"):
+            pico.antimeridian.antimeridian_cut(collection)
+        self.assertIsNone(line.crs)
+
+        tagged_feature = pico.Feature(line, {}, crs=projected)
+        with self.assertRaisesRegex(ValueError, "antimeridian cutting requires CRS84"):
+            pico.todict(tagged_feature, antimeridian_cutting=True)
+        result = pico.todict(tagged_feature)
+        self.assertEqual(result["geometry"]["type"], "LineString")
+        self.assertEqual(result["bbox"], [-100, 10, 100, 20])
+
+        explicit_crs = pico.Feature(pico.GeometryCollection([tagged]), {}, crs=projected)
+        self.assertEqual(pico.todict(explicit_crs)["geometry"]["geometries"][0]["type"],
+                         "MultiLineString")
+        cut = pico.antimeridian.antimeridian_cut(explicit_crs)
+        self.assertIsInstance(cut.geometry.geometries[0], pico.MultiLineString)
 
     def test_serialize_multipoint(self):
         multipoint = pico.MultiPoint([[44.0, 17.0], [43.0, 17.5], [-2.1, 4.0]],

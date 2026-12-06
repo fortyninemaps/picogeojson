@@ -1,7 +1,8 @@
 # Implements antimeridian cutting
-from typing import overload
+from typing import cast, overload
 
-from ._typing import LineCoordinates, Position
+from ._typing import CRS, LineCoordinates, Position
+from .crs import _require_antimeridian_cutting_crs
 from .polygon_clipping import clip_polygon
 from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
                     GeometryCollection, LineString, MultiLineString,
@@ -119,6 +120,9 @@ def antimeridian_cut(obj: FeatureCollection) -> FeatureCollection: ...
 def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     """ Split geometries wherever they cross the antimeridian.
 
+    Cutting requires CRS84 or the implicit GeoJSON default. A geometry with
+    an unsupported CRS raises ValueError.
+
     A split promotes a LineString to a MultiLineString or a Polygon to a
     MultiPolygon.
 
@@ -127,6 +131,23 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     each edge. A ring winding around a pole, a shell spanning a full turn, or
     an ambiguous cut raises ValueError.
     """
+    return _antimeridian_cut(obj, None)
+
+
+def _antimeridian_cut(obj: GeoJSONValue, inherited_crs: CRS | None) -> GeoJSONValue:
+    crs = obj.crs if obj.crs is not None else inherited_crs
+    if isinstance(obj, GeometryCollection):
+        geometries = [cast(Geometry, _antimeridian_cut(geom, crs)) for geom in obj.geometries]
+        return GeometryCollection(geometries, obj.crs)
+    if isinstance(obj, Feature):
+        geometry = obj.geometry
+        return Feature(cast(Geometry, _antimeridian_cut(geometry, crs))
+                       if geometry is not None else None, obj.properties, obj.id, obj.crs)
+    if isinstance(obj, FeatureCollection):
+        features = [cast(Feature, _antimeridian_cut(f, crs)) for f in obj.features]
+        return FeatureCollection(features, obj.crs)
+    _require_antimeridian_cutting_crs(crs)
+
     if isinstance(obj, LineString):
         parts = _split_line(obj.coordinates)
         if len(parts) > 1:
@@ -147,15 +168,5 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     elif isinstance(obj, MultiPolygon):
         polygons = [part for polygon in obj.coordinates for part in clip_polygon(polygon)]
         return MultiPolygon(polygons, obj.crs)
-    elif isinstance(obj, GeometryCollection):
-        geometries = [antimeridian_cut(geom) for geom in obj.geometries]
-        return GeometryCollection(geometries, obj.crs)
-    elif isinstance(obj, Feature):
-        geometry = obj.geometry
-        return Feature(antimeridian_cut(geometry) if geometry is not None else None,
-                       obj.properties, obj.id, obj.crs)
-    elif isinstance(obj, FeatureCollection):
-        return FeatureCollection([antimeridian_cut(f) for f in obj.features],
-                                 obj.crs)
     else:
         return obj

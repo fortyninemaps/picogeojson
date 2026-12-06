@@ -24,11 +24,8 @@ deserializer_args = """
     ----------
 
     defaultcrs
-        Default CRS member for incoming geometries. When inputs have no CRS
-        member, this CRS is assumed. In accordance with RFC 7946, this is taken
-        to be longitude and latitude on the WGS84 ellipsoid, however this
-        behaviour may be altered by assigning to the DEFAULTCRS module
-        variable.
+        Fallback CRS for incoming objects without a local or inherited CRS
+        member. Defaults to longitude and latitude on the WGS84 ellipsoid.
     """
 
 @docstring_insert(deserializer_args)
@@ -61,79 +58,71 @@ class Deserializer:
         with open(cast(FilePath, f)) as stream:
             return self.deserialize(ujson.load(stream))
 
-    def _parsePoint(self, d: Mapping[str, Any]) -> Point:
-        crs = d.get("crs", self.defaultcrs)
+    def _parsePoint(self, d: Mapping[str, Any], crs: CRS | None) -> Point:
         return Point(d["coordinates"], crs)
 
-    def _parseMultiPoint(self, d: Mapping[str, Any]) -> MultiPoint:
-        crs = d.get("crs", self.defaultcrs)
+    def _parseMultiPoint(self, d: Mapping[str, Any], crs: CRS | None) -> MultiPoint:
         return MultiPoint(d["coordinates"], crs)
 
-    def _parseLineString(self, d: Mapping[str, Any]) -> LineString:
-        crs = d.get("crs", self.defaultcrs)
+    def _parseLineString(self, d: Mapping[str, Any], crs: CRS | None) -> LineString:
         return LineString(d["coordinates"], crs)
 
-    def _parseMultiLineString(self, d: Mapping[str, Any]) -> MultiLineString:
-        crs = d.get("crs", self.defaultcrs)
+    def _parseMultiLineString(self, d: Mapping[str, Any], crs: CRS | None) -> MultiLineString:
         return MultiLineString(d["coordinates"], crs)
 
-    def _parsePolygon(self, d: Mapping[str, Any]) -> Polygon:
-        crs = d.get("crs", self.defaultcrs)
+    def _parsePolygon(self, d: Mapping[str, Any], crs: CRS | None) -> Polygon:
         coordinates = d["coordinates"]
         validate_coordinates("Polygon", coordinates, allow_open_rings=True)
         return Polygon(coordinates, crs)
 
-    def _parseMultiPolygon(self, d: Mapping[str, Any]) -> MultiPolygon:
-        crs = d.get("crs", self.defaultcrs)
+    def _parseMultiPolygon(self, d: Mapping[str, Any], crs: CRS | None) -> MultiPolygon:
         coordinates = d["coordinates"]
         validate_coordinates("MultiPolygon", coordinates, allow_open_rings=True)
         return MultiPolygon(copy.deepcopy(coordinates), crs)
 
-    def _parseGeometryCollection(self, o: Mapping[str, Any]) -> GeometryCollection:
-        crs = o.get("crs", self.defaultcrs)
-        geoms = [cast(Geometry, self._deserialize(g)) for g in o["geometries"]]
+    def _parseGeometryCollection(self, o: Mapping[str, Any], crs: CRS | None) -> GeometryCollection:
+        geoms = [cast(Geometry, self._deserialize(g, crs)) for g in o["geometries"]]
         return GeometryCollection(geoms, crs)
 
-    def _parseFeature(self, o: Mapping[str, Any]) -> Feature:
-        crs = o.get("crs", self.defaultcrs)
+    def _parseFeature(self, o: Mapping[str, Any], crs: CRS | None) -> Feature:
         geometry = o["geometry"]
-        geom = cast(Geometry, self._deserialize(geometry)) if geometry is not None else None
+        geom = cast(Geometry, self._deserialize(geometry, crs)) if geometry is not None else None
         prop = o["properties"]
         fid = o.get("id", None)
         return Feature(geom, prop, fid, crs)
 
-    def _parseFeatureCollection(self, o: Mapping[str, Any]) -> FeatureCollection:
-        crs = o.get("crs", self.defaultcrs)
-        features = [self._parseFeature(f) for f in o["features"]]
+    def _parseFeatureCollection(self, o: Mapping[str, Any], crs: CRS | None) -> FeatureCollection:
+        features = [self._parseFeature(f, f.get("crs", crs)) for f in o["features"]]
         return FeatureCollection(features, crs)
 
-    def _deserialize(self, d: Mapping[str, Any]) -> GeoJSONValue:
+    def _deserialize(self, d: Mapping[str, Any], inherited_crs: CRS | None) -> GeoJSONValue:
         t = d["type"]
+        crs = d.get("crs", inherited_crs)
         raw: GeoJSONValue
         if t == "FeatureCollection":
-            raw = self._parseFeatureCollection(d)
+            raw = self._parseFeatureCollection(d, crs)
         elif t == "Feature":
-            raw = self._parseFeature(d)
+            raw = self._parseFeature(d, crs)
         elif t == "Point":
-            raw = self._parsePoint(d)
+            raw = self._parsePoint(d, crs)
         elif t == "MultiPoint":
-            raw = self._parseMultiPoint(d)
+            raw = self._parseMultiPoint(d, crs)
         elif t == "LineString":
-            raw = self._parseLineString(d)
+            raw = self._parseLineString(d, crs)
         elif t == "MultiLineString":
-            raw = self._parseMultiLineString(d)
+            raw = self._parseMultiLineString(d, crs)
         elif t == "Polygon":
-            raw = self._parsePolygon(d)
+            raw = self._parsePolygon(d, crs)
         elif t == "MultiPolygon":
-            raw = self._parseMultiPolygon(d)
+            raw = self._parseMultiPolygon(d, crs)
         elif t == "GeometryCollection":
-            raw = self._parseGeometryCollection(d)
+            raw = self._parseGeometryCollection(d, crs)
         else:
             raise TypeError("Unrecognized type {0}".format(t))
         return raw
 
     def deserialize(self, d: Mapping[str, Any]) -> GeoJSON:
-        return GeoJSON(self._deserialize(d))
+        return GeoJSON(self._deserialize(d, self.defaultcrs))
 
 @docstring_insert(deserializer_args)
 def fromdict(dct: Mapping[str, Any], *, defaultcrs: CRS | None = None) -> GeoJSON:
