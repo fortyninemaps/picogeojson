@@ -37,11 +37,23 @@ def merge(items: Iterable[GeoJSONValue]) -> GeoJSONValue:
 
         if t0 == "Point":
             return MultiPoint([g.coordinates for g in cast(list[Point], items)], crs=items[0].crs)
+        elif t0 == "MultiPoint":
+            points = cast(list[MultiPoint], items)
+            positions = itertools.chain.from_iterable(g.coordinates for g in points)
+            return MultiPoint(positions, crs=items[0].crs)
         elif t0 == "LineString":
             lines = cast(list[LineString], items)
             return MultiLineString([g.coordinates for g in lines], crs=items[0].crs)
+        elif t0 == "MultiLineString":
+            multilines = cast(list[MultiLineString], items)
+            line_parts = itertools.chain.from_iterable(g.coordinates for g in multilines)
+            return MultiLineString(line_parts, crs=items[0].crs)
         elif t0 == "Polygon":
             return MultiPolygon([g.coordinates for g in cast(list[Polygon], items)], crs=items[0].crs)
+        elif t0 == "MultiPolygon":
+            multipolygons = cast(list[MultiPolygon], items)
+            polygon_parts = itertools.chain.from_iterable(g.coordinates for g in multipolygons)
+            return MultiPolygon(polygon_parts, crs=items[0].crs)
         elif t0 == "GeometryCollection":
             return GeometryCollection(cast(list[GeometryCollection], items), crs=items[0].crs)
         elif t0 == "Feature":

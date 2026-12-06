@@ -843,6 +843,29 @@ class MergeBurstTests(unittest.TestCase):
         self.assertEqual(type(merged).__name__, "MultiPolygon")
         self.assertEqual(len(merged.coordinates), 4)
 
+    def test_merge_same_type_multipart_geometries(self):
+        shell = [(0, 0), (3, 0), (3, 3), (0, 3), (0, 0)]
+        hole = [(1, 1), (1, 2), (2, 2), (2, 1), (1, 1)]
+        triangle = [(4, 4), (6, 4), (6, 5), (4, 4)]
+        cases = [
+            (pico.MultiPoint, [(1, 2), (3, 4)], [(5, 6)]),
+            (pico.MultiLineString, [[(1, 2), (3, 4)]], [[(5, 6), (7, 8)], [(9, 10), (11, 12)]]),
+            (pico.MultiPolygon, [[shell, hole]], [[triangle]]),
+        ]
+        for constructor, left_coordinates, right_coordinates in cases:
+            with self.subTest(constructor=constructor):
+                left = constructor(left_coordinates, crs=DEFAULTCRS)
+                right = constructor(right_coordinates, crs=DEFAULTCRS)
+                result = merge(iter([left, right]))
+
+                self.assertIs(type(result), constructor)
+                self.assertEqual(result.coordinates, left.coordinates + right.coordinates)
+                self.assertEqual(result.crs, DEFAULTCRS)
+
+                right.crs = None
+                with self.assertRaisesRegex(ValueError, "all inputs must share the same CRS"):
+                    merge([left, right])
+
     def test_merge_geometrycollections(self):
         gcs = [pico.GeometryCollection([
                     pico.Point((1, 2)),
