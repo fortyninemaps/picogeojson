@@ -32,13 +32,19 @@ def _validate_ordinate(value: object) -> None:
 
 def _validate_shape(value: object, levels: tuple[_CoordinateLevel, ...]) -> None:
     name, members, minimum = levels[0]
-    if (isinstance(value, (str, bytes, bytearray, Mapping))
-            or not hasattr(value, "__len__") or not hasattr(value, "__getitem__")):
+    value_type = type(value)
+    if (value_type is not list and value_type is not tuple
+            and (isinstance(value, (str, bytes, bytearray, Mapping))
+                 or not hasattr(value, "__len__") or not hasattr(value, "__getitem__"))):
         raise TypeError(f"{name} must be a coordinate array")
     coordinates = cast(Sequence[object], value)
     if len(levels) == 1:
         for ordinate in coordinates:
-            _validate_ordinate(ordinate)
+            if type(ordinate) is float:
+                if not isfinite(ordinate):
+                    raise ValueError("coordinate ordinates must be finite")
+            elif type(ordinate) is not int:
+                _validate_ordinate(ordinate)
     else:
         child_levels = levels[1:]
         for child in coordinates:
