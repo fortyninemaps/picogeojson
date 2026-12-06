@@ -1,7 +1,9 @@
 import itertools
 from collections.abc import Iterable, Iterator
+from copy import copy
 from typing import cast
 
+from ._typing import CRS
 from .types import (Point, MultiPoint, LineString, MultiLineString,
                     Polygon, MultiPolygon, GeometryCollection,
                     Feature, FeatureCollection, Geometry, GeoJSONValue)
@@ -79,32 +81,42 @@ def merge(items: Iterable[GeoJSONValue]) -> GeoJSONValue:
         raise TypeError("no rule to merge {}".format(set(type(g).__name__ for g in items)))
 
 def burst(item: GeoJSONValue) -> Iterator[Point | LineString | Polygon | Feature]:
-    """ Break a composite GeoJSON object into its atomic members. """
-    if type(item).__name__ == "GeometryCollection":
+    """ Break a composite GeoJSON object into its atomic members.
+
+    Members use their own CRS or inherit the nearest enclosing CRS. Existing
+    members that need inherited CRS metadata are shallow-copied.
+    """
+    yield from _burst(item, None)
+
+
+def _burst(item: GeoJSONValue, inherited_crs: CRS | None) -> Iterator[Point | LineString | Polygon | Feature]:
+    crs = item.crs if item.crs is not None else inherited_crs
+    geometry_type = type(item).__name__
+    if geometry_type == "GeometryCollection":
         for geometry in cast(GeometryCollection, item).geometries:
-            for subgeometry in burst(geometry):
-                subgeometry.crs = item.crs
-                yield subgeometry
+            yield from _burst(geometry, crs)
 
-    elif type(item).__name__ == "FeatureCollection":
+    elif geometry_type == "FeatureCollection":
         for feature in cast(FeatureCollection, item).features:
-            if item.crs is not None:
-                feature.crs = item.crs
-            yield feature
+            yield from _burst(feature, crs)
 
-    elif type(item).__name__ == "MultiPoint":
+    elif geometry_type == "MultiPoint":
         for position in cast(MultiPoint, item).coordinates:
-            yield Point(position, crs=item.crs)
+            yield Point(position, crs=crs)
 
-    elif type(item).__name__ == "MultiLineString":
+    elif geometry_type == "MultiLineString":
         for line in cast(MultiLineString, item).coordinates:
-            yield LineString(line, crs=item.crs)
+            yield LineString(line, crs=crs)
 
-    elif type(item).__name__ == "MultiPolygon":
+    elif geometry_type == "MultiPolygon":
         for polygon in cast(MultiPolygon, item).coordinates:
-            yield Polygon(polygon, crs=item.crs)
+            yield Polygon(polygon, crs=crs)
 
     else:
-        yield cast(Point | LineString | Polygon | Feature, item)
+        member = cast(Point | LineString | Polygon | Feature, item)
+        if member.crs is None and crs is not None:
+            member = copy(member)
+            member.crs = crs
+        yield member
 
 

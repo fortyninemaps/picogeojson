@@ -1129,6 +1129,29 @@ class MergeBurstTests(unittest.TestCase):
         self.assertEqual(len(result), 5)
         self.assertEqual(result[0].crs, DEFAULTCRS)
 
+    def test_burst_keeps_member_crs_in_untagged_collection(self):
+        point = pico.Point((1, 2), crs=DEFAULTCRS)
+        (result,) = burst(pico.GeometryCollection([point]))
+        self.assertIs(result, point)
+        self.assertEqual(point.crs, DEFAULTCRS)
+
+    def test_burst_uses_nearest_crs_without_mutating_shared_members(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        point = pico.Point((1, 2))
+        tagged = pico.Point((3, 4), crs=DEFAULTCRS)
+        nested = pico.GeometryCollection([point, tagged, pico.MultiPoint([(5, 6)])], crs=projected)
+        collection = pico.GeometryCollection([point, nested], crs=DEFAULTCRS)
+
+        outer, inner, explicit, split = burst(collection)
+        self.assertEqual(outer.crs, DEFAULTCRS)
+        self.assertEqual(inner.crs, projected)
+        self.assertEqual(explicit.crs, DEFAULTCRS)
+        self.assertEqual(split.crs, projected)
+        self.assertIsNot(outer, point)
+        self.assertIsNot(inner, point)
+        self.assertIs(explicit, tagged)
+        self.assertIsNone(point.crs)
+
     def test_burst_multipolygon(self):
         result = list(burst(pico.MultiPolygon([
                                     [[(1, 2), (2, 3), (1, 3), (1, 2)]],
@@ -1138,16 +1161,20 @@ class MergeBurstTests(unittest.TestCase):
         self.assertEqual(result[0].crs, DEFAULTCRS)
 
     def test_burst_feature_collection(self):
-        result = list(burst(pico.FeatureCollection([
-            pico.Feature(pico.Point((1, 2)),
-                                properties={"desc": "a point"}),
-            pico.Feature(pico.MultiPolygon([
-                                    [[(1, 2), (2, 3), (1, 3), (1, 2)]],
-                                    [[(1, 2), (-2, -3), (-1, -3), (1, 2)]]]),
-                                properties={"desc": "some triangles"})
-            ], crs=DEFAULTCRS)))
-        self.assertEqual(len(result), 2)
-        self.assertEqual(result[0].crs, DEFAULTCRS)
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        feature = pico.Feature(pico.Point((1, 2)), properties={"desc": "a point"}, id=1)
+        tagged = pico.Feature(pico.MultiPolygon([
+            [[(1, 2), (2, 3), (1, 3), (1, 2)]],
+            [[(1, 2), (-2, -3), (-1, -3), (1, 2)]],
+        ]), properties={"desc": "some triangles"}, crs=projected)
+
+        inherited, explicit = burst(pico.FeatureCollection([feature, tagged], crs=DEFAULTCRS))
+        self.assertEqual(inherited, pico.Feature(feature.geometry, feature.properties, 1, DEFAULTCRS))
+        self.assertIs(inherited.geometry, feature.geometry)
+        self.assertIsNot(inherited, feature)
+        self.assertIsNone(feature.crs)
+        self.assertIs(explicit, tagged)
+        self.assertEqual(tagged.crs, projected)
 
 if __name__ == "__main__":
     unittest.main()
