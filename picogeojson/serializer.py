@@ -11,6 +11,7 @@ from .funcs import identity
 from .types import (Feature, FeatureCollection, GeoJSONValue,
                     GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
+from .validators import validate_coordinates
 
 
 _Destination: TypeAlias = FilePath | Writable | WritablePath
@@ -70,6 +71,7 @@ class Serializer:
             return self.feature_collection_asdict(geom)
 
         geometry_type = type(geom).__name__
+        validate_coordinates(geometry_type, geom.coordinates)
         coordinates: Coordinates
         if self.antimeridian_cutting and geometry_type == "LineString":
             parts = self._prepare_line_parts(cast(LineString, geom).coordinates)
@@ -87,6 +89,8 @@ class Serializer:
                 geometry_type = type(geom).__name__
             coordinates = self.prepare_coords(geom.coordinates)
 
+        if coordinates is not geom.coordinates:
+            validate_coordinates(geometry_type, coordinates)
         d: dict[str, Any] = {"type": geometry_type, "coordinates": coordinates}
         self._add_bbox(d, root)
         if root and self.write_crs and (geom.crs is not None):

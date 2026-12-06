@@ -37,6 +37,38 @@ class InvalidCoordTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             pico.MultiPolygon([[(1, 2), (3, 4), (5, 6)]])
 
+    def test_rejects_short_coordinate_arrays(self):
+        cases = [
+            (pico.Point, [1]),
+            (pico.LineString, [(1, 2)]),
+            (pico.MultiLineString, [[(1, 2), (3, 4)], [(5, 6)]]),
+            (pico.Polygon, [[(0, 0), (1, 1), (0, 0)]]),
+        ]
+        for constructor, coordinates in cases:
+            with self.subTest(constructor=constructor):
+                with self.assertRaisesRegex(ValueError, "at least"):
+                    constructor(coordinates)
+
+    def test_rejects_non_numeric_coordinates_at_any_depth(self):
+        ring = [(0, 0), (1, 0), (1, 1), (0, 0)]
+        cases = [
+            (pico.Point, [1, "north"]),
+            (pico.Point, [1, True]),
+            (pico.MultiPoint, [(1, 2), (3, "north")]),
+            (pico.LineString, [(1, 2), "north"]),
+            (pico.MultiPolygon, [[ring], [[(0, 0), (1, 0), (1, "north")]]]),
+        ]
+        for constructor, coordinates in cases:
+            with self.subTest(constructor=constructor, coordinates=coordinates):
+                with self.assertRaisesRegex(TypeError, "real numbers|coordinate array"):
+                    constructor(coordinates)
+
+    def test_rejects_non_finite_coordinates(self):
+        for ordinate in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(ordinate=ordinate):
+                with self.assertRaisesRegex(ValueError, "coordinate ordinates must be finite"):
+                    pico.Point((1, 2, ordinate))
+
 class ClosedRingTests(unittest.TestCase):
     """ Polygon geometries created from open rings should automatically close
     themselves. """

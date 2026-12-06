@@ -140,6 +140,12 @@ class DeserializerTests(unittest.TestCase):
         self.assertEqual(type(fc.geometry).__name__, "Polygon")
         self.assertEqual(fc.properties["name"], "Strathcona")
 
+    def test_invalid_polygon_coordinates_raise_validation_error(self):
+        for geometry_type, coordinates in (("Polygon", [[]]), ("MultiPolygon", [[[]]])):
+            with self.subTest(geometry_type=geometry_type):
+                with self.assertRaisesRegex(ValueError, "Linear ring must contain"):
+                    pico.fromstring(json.dumps({"type": geometry_type, "coordinates": coordinates}))
+
     def test_featurecollection_read(self):
         fc = self.deserializer.fromfile(os.path.join(TESTDATA, 'featurecollection.json')).raw
         self.assertTrue(isinstance(fc.features[0].geometry, pico.Point))
@@ -205,6 +211,24 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual(d["geometry"]["coordinates"], geom.geometry.coordinates)
         self.assertEqual(d["properties"], geom.properties)
         return
+
+    def test_serialize_rejects_mutated_coordinates(self):
+        line = pico.LineString([(1, 2), (3, 4)])
+        feature = pico.Feature(line, {})
+        line.coordinates[1] = (3, float("nan"))
+        for serialise in (pico.todict, pico.tostring):
+            with self.subTest(serialise=serialise):
+                with self.assertRaisesRegex(ValueError, "coordinate ordinates must be finite"):
+                    serialise(feature, write_bbox=False, antimeridian_cutting=False)
+
+        line.coordinates.pop()
+        with self.assertRaisesRegex(ValueError, "LineString must contain at least 2 positions"):
+            pico.tostring(feature)
+
+    def test_serialize_rejects_non_finite_generated_coordinates(self):
+        line = pico.LineString([(170, 0, 1e308), (-175, 30, 1e308)])
+        with self.assertRaisesRegex(ValueError, "coordinate ordinates must be finite"):
+            pico.todict(line, write_bbox=False)
 
     def test_serialize_point(self):
         pt = pico.Point((44.0, 17.0), DEFAULTCRS)

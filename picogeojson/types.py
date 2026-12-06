@@ -18,7 +18,8 @@ _Rings = TypeVar("_Rings", bound=list[Any])
 def as_nested_lists(obj: Iterable[object]) -> list[Any]:
     """ Convert all but the lowest level of iterables to lists. """
     def is_coords(a: object) -> bool:
-        return isinstance(a, Sequence) and isinstance(a[0], Sequence)
+        return (isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
+                and len(a) > 0 and isinstance(a[0], Sequence))
     return [as_nested_lists(cast(Sequence[object], a)) if is_coords(a) else a for a in obj]
 
 def close_rings_inplace(obj: _Rings) -> _Rings:
@@ -39,7 +40,9 @@ def as_closed_lists(obj: Iterable[object]) -> list[Any]:
 
 def polygon_converter(obj: Iterable[LineCoordinates]) -> list[LineCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
-    rings = close_rings_inplace(as_nested_lists(obj))
+    rings = as_nested_lists(obj)
+    validators.validate_coordinates("Polygon", rings, allow_open_rings=True)
+    close_rings_inplace(rings)
     for i, ring in enumerate(rings):
         if bool(i) is is_counterclockwise(ring):
             rings[i] = ring[::-1]
@@ -47,7 +50,9 @@ def polygon_converter(obj: Iterable[LineCoordinates]) -> list[LineCoordinates]:
 
 def multipolygon_converter(obj: Iterable[PolygonCoordinates]) -> list[PolygonCoordinates]:
     """ Ensure that rings closed and correctly oriented. """
-    polygons = close_rings_inplace(as_nested_lists(obj))
+    polygons = as_nested_lists(obj)
+    validators.validate_coordinates("MultiPolygon", polygons, allow_open_rings=True)
+    close_rings_inplace(polygons)
     for j, cx in enumerate(polygons):
         for i, ring in enumerate(cx):
             if bool(i) is is_counterclockwise(ring):
@@ -92,7 +97,7 @@ class Point(After["Point"]):
     crs: CRS | None = None
 
     def __post_init__(self) -> None:
-        validators.depth1(self, None, self.coordinates)
+        validators.validate_coordinates("Point", self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> Point:
         return Point(func(self.coordinates), self.crs)
@@ -105,7 +110,7 @@ class MultiPoint(After["MultiPoint"]):
     def __init__(self, coordinates: Iterable[Position], crs: CRS | None = None) -> None:
         self.coordinates = as_nested_lists(coordinates)
         self.crs = crs
-        validators.depth2(self, None, self.coordinates)
+        validators.validate_coordinates("MultiPoint", self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiPoint:
         return MultiPoint(list(map(func, self.coordinates)), self.crs)
@@ -118,7 +123,7 @@ class LineString(After["LineString"]):
     def __init__(self, coordinates: Iterable[Position], crs: CRS | None = None) -> None:
         self.coordinates = as_nested_lists(coordinates)
         self.crs = crs
-        validators.depth2(self, None, self.coordinates)
+        validators.validate_coordinates("LineString", self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> LineString:
         return LineString(list(map(func, self.coordinates)), self.crs)
@@ -131,7 +136,7 @@ class MultiLineString(After["MultiLineString"]):
     def __init__(self, coordinates: Iterable[LineCoordinates], crs: CRS | None = None) -> None:
         self.coordinates = as_nested_lists(coordinates)
         self.crs = crs
-        validators.depth3(self, None, self.coordinates)
+        validators.validate_coordinates("MultiLineString", self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiLineString:
         return MultiLineString([list(map(func, cx)) for cx in self.coordinates],
@@ -145,7 +150,6 @@ class Polygon(After["Polygon"]):
     def __init__(self, coordinates: Iterable[LineCoordinates], crs: CRS | None = None) -> None:
         self.coordinates = polygon_converter(coordinates)
         self.crs = crs
-        validators.depth3(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> Polygon:
         return Polygon([list(map(func, cx)) for cx in self.coordinates], self.crs)
@@ -158,7 +162,6 @@ class MultiPolygon(After["MultiPolygon"]):
     def __init__(self, coordinates: Iterable[PolygonCoordinates], crs: CRS | None = None) -> None:
         self.coordinates = multipolygon_converter(coordinates)
         self.crs = crs
-        validators.depth4(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiPolygon:
         return MultiPolygon([[list(map(func, cx)) for cx in poly] for poly in self.coordinates],

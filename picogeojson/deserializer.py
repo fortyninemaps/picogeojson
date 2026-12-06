@@ -15,6 +15,7 @@ from .crs import DEFAULTCRS
 from .geojson import GeoJSON
 
 from .docstrings import docstring_insert
+from .validators import validate_coordinates
 
 _Source: TypeAlias = FilePath | Readable | ReadablePath
 
@@ -78,7 +79,9 @@ class Deserializer:
 
     def _parsePolygon(self, d: Mapping[str, Any]) -> Polygon:
         crs = d.get("crs", self.defaultcrs)
-        coords = copy.copy(d["coordinates"])
+        coordinates = d["coordinates"]
+        validate_coordinates("Polygon", coordinates, allow_open_rings=True)
+        coords = copy.copy(coordinates)
         for i, ring in enumerate(coords):
             if ring[0] != ring[-1]:
                 ring.append(ring[0])
@@ -86,7 +89,9 @@ class Deserializer:
 
     def _parseMultiPolygon(self, d: Mapping[str, Any]) -> MultiPolygon:
         crs = d.get("crs", self.defaultcrs)
-        coords = copy.deepcopy(d["coordinates"])
+        coordinates = d["coordinates"]
+        validate_coordinates("MultiPolygon", coordinates, allow_open_rings=True)
+        coords = copy.deepcopy(coordinates)
         for j, polygon in enumerate(coords):
             for i, ring in enumerate(polygon):
                 if ring[0] != ring[-1]:
