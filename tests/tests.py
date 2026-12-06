@@ -1,14 +1,9 @@
 import json
 import io
 import os
-import sys
+import pathlib
 import unittest
 from tempfile import TemporaryDirectory
-
-try:
-    import pathlib
-except ImportError:
-    pass
 
 import picogeojson as pico
 from picogeojson import Serializer, Deserializer, DEFAULTCRS
@@ -104,7 +99,6 @@ class DeserializerTests(unittest.TestCase):
             [[[100.0, 0.0], [101.0, 0.0], [101.0, 1.0], [100.0, 1.0], [100.0, 0.0]]])
         return
 
-    @unittest.skipIf(sys.version_info < (3, 4), "pathlib support missing")
     def test_polygon_read_pathlib(self):
         res = self.deserializer.fromfile(pathlib.Path(TESTDATA) / 'polygon.json')
         self.assertEqual(res.raw.coordinates,

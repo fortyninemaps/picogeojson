@@ -11,7 +11,7 @@ from .types import (Point, MultiPoint, LineString, MultiLineString, Polygon,
 
 _T = TypeVar("_T", bound=GeoJSONValue)
 
-class GeoJSON(object):
+class GeoJSON:
 
     def __init__(self, raw: GeoJSONValue) -> None:
         self.raw = raw

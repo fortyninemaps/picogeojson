@@ -36,7 +36,7 @@ serializer_args = """
     """
 
 @docstring_insert(serializer_args)
-class Serializer(object):
+class Serializer:
     """ Convert geometries and features to GeoJSON.
 
     Usage

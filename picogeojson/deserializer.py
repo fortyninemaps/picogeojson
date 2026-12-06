@@ -31,7 +31,7 @@ deserializer_args = """
     """
 
 @docstring_insert(deserializer_args)
-class Deserializer(object):
+class Deserializer:
     """ Parse GeoJSON with deserializer.fromfile() or deserializer.fromstring().
 
     {}"""
