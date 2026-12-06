@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, fields, is_dataclass
+from reprlib import recursive_repr
 from typing import Any, Generic, TypeAlias, TypeVar, cast
-
-import attr
 
 from . import validators
 from ._typing import (CRS, CoordinateTransform, FeatureID, LineCoordinates,
@@ -20,12 +20,6 @@ def as_nested_lists(obj: Iterable[object]) -> list[Any]:
     def is_coords(a: object) -> bool:
         return isinstance(a, Sequence) and isinstance(a[0], Sequence)
     return [as_nested_lists(cast(Sequence[object], a)) if is_coords(a) else a for a in obj]
-
-def _position_list(positions: Iterable[Position]) -> list[Position]:
-    return as_nested_lists(positions)
-
-def _line_list(lines: Iterable[LineCoordinates]) -> list[LineCoordinates]:
-    return as_nested_lists(lines)
 
 def close_rings_inplace(obj: _Rings) -> _Rings:
     """ Ensure rings in a list of lists are closed. """
@@ -61,70 +55,122 @@ def multipolygon_converter(obj: Iterable[PolygonCoordinates]) -> list[PolygonCoo
     return polygons
 
 class After(Generic[_Visited]):
+    @recursive_repr()
+    def __repr__(self) -> str:
+        if not is_dataclass(self):
+            return object.__repr__(self)
+        name = type(self).__qualname__.rsplit("<locals>.", 1)[-1]
+        visible = ", ".join(f"{member.name}={getattr(self, member.name)!r}"
+                            for member in fields(self) if member.repr)
+        return f"{name}({visible})"
+
+    def __getstate__(self) -> tuple[object, ...] | dict[str, object]:
+        if not is_dataclass(self):
+            return vars(self)
+        # A positional state can also be loaded by older releases.
+        return tuple(getattr(self, member.name) for member in fields(self))
+
+    def __setstate__(self, state: tuple[object, ...] | dict[str, object]) -> None:
+        if not is_dataclass(self):
+            vars(self).update(cast(dict[str, object], state))
+            return
+        members = fields(self)
+        if isinstance(state, tuple):
+            state = {member.name: value for member, value in zip(members, state)}
+        for member in members:
+            if member.name in state:
+                object.__setattr__(self, member.name, state[member.name])
+
     def after(self, func: Callable[[_Visited], _Result],
               cond: Callable[[_Visited], object] = true) -> _Visited | _Result:
         obj = cast(_Visited, self)
         return func(obj) if cond(obj) else obj
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class Point(After["Point"]):
-    coordinates: Position = attr.ib(validator=validators.depth1)
-    crs: CRS | None = attr.ib(default=None)
+    coordinates: Position
+    crs: CRS | None = None
+
+    def __post_init__(self) -> None:
+        validators.depth1(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> Point:
         return Point(func(self.coordinates), self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class MultiPoint(After["MultiPoint"]):
-    coordinates: list[Position] = attr.ib(repr=False, converter=_position_list,
-                                          validator=validators.depth2)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    coordinates: list[Position] = field(repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __init__(self, coordinates: Iterable[Position], crs: CRS | None = None) -> None:
+        self.coordinates = as_nested_lists(coordinates)
+        self.crs = crs
+        validators.depth2(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiPoint:
         return MultiPoint(list(map(func, self.coordinates)), self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class LineString(After["LineString"]):
-    coordinates: list[Position] = attr.ib(repr=False, converter=_position_list,
-                                          validator=validators.depth2)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    coordinates: list[Position] = field(repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __init__(self, coordinates: Iterable[Position], crs: CRS | None = None) -> None:
+        self.coordinates = as_nested_lists(coordinates)
+        self.crs = crs
+        validators.depth2(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> LineString:
         return LineString(list(map(func, self.coordinates)), self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class MultiLineString(After["MultiLineString"]):
-    coordinates: list[LineCoordinates] = attr.ib(repr=False, converter=_line_list,
-                                                  validator=validators.depth3)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    coordinates: list[LineCoordinates] = field(repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __init__(self, coordinates: Iterable[LineCoordinates], crs: CRS | None = None) -> None:
+        self.coordinates = as_nested_lists(coordinates)
+        self.crs = crs
+        validators.depth3(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiLineString:
         return MultiLineString([list(map(func, cx)) for cx in self.coordinates],
                                self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class Polygon(After["Polygon"]):
-    coordinates: list[LineCoordinates] = attr.ib(repr=False, converter=polygon_converter,
-                                                  validator=validators.depth3)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    coordinates: list[LineCoordinates] = field(repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __init__(self, coordinates: Iterable[LineCoordinates], crs: CRS | None = None) -> None:
+        self.coordinates = polygon_converter(coordinates)
+        self.crs = crs
+        validators.depth3(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> Polygon:
         return Polygon([list(map(func, cx)) for cx in self.coordinates], self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class MultiPolygon(After["MultiPolygon"]):
-    coordinates: list[PolygonCoordinates] = attr.ib(repr=False, converter=multipolygon_converter,
-                                                     validator=validators.depth4)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    coordinates: list[PolygonCoordinates] = field(repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __init__(self, coordinates: Iterable[PolygonCoordinates], crs: CRS | None = None) -> None:
+        self.coordinates = multipolygon_converter(coordinates)
+        self.crs = crs
+        validators.depth4(self, None, self.coordinates)
 
     def transform(self, func: CoordinateTransform) -> MultiPolygon:
         return MultiPolygon([[list(map(func, cx)) for cx in poly] for poly in self.coordinates],
                             self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class GeometryCollection(After["Geometry"]):
-    geometries: Sequence[Geometry] = attr.ib(validator=validators.only_geometries)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    geometries: Sequence[Geometry]
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        validators.only_geometries(self, None, self.geometries)
 
     def __add__(self, other: GeometryCollection) -> GeometryCollection:
         geometries = cast(list[Geometry], self.geometries) + cast(list[Geometry], other.geometries)
@@ -153,16 +199,17 @@ class GeometryCollection(After["Geometry"]):
 
 CoordinateGeometry: TypeAlias = Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon
 Geometry: TypeAlias = CoordinateGeometry | GeometryCollection
-# Older attrs versions snapshot globals before the recursive alias exists.
-GeometryCollection.__init__.__annotations__["geometries"] = Sequence[Geometry]
 
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class Feature(After["Geometry | Feature"]):
-    geometry: Geometry = attr.ib(validator=validators.is_geometry)
-    properties: Properties = attr.ib()
-    id: FeatureID = attr.ib(default=None, repr=False)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    geometry: Geometry
+    properties: Properties
+    id: FeatureID = field(default=None, repr=False)
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        validators.is_geometry(self, None, self.geometry)
 
     def after(self, func: Callable[[Geometry | Feature], _Result],
               cond: Callable[[Geometry | Feature], object] = true) -> Feature | _Result:
@@ -182,10 +229,13 @@ class Feature(After["Geometry | Feature"]):
         """ Return a new feature with *func* applied to its properties. """
         return Feature(self.geometry, func(self.properties), self.id, self.crs)
 
-@attr.s(cmp=True, slots=True)
+@dataclass(order=True, repr=False, slots=True)
 class FeatureCollection(After["GeoJSONValue"]):
-    features: Sequence[Feature] = attr.ib(validator=validators.only_features)
-    crs: CRS | None = attr.ib(default=None, repr=False)
+    features: Sequence[Feature]
+    crs: CRS | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        validators.only_features(self, None, self.features)
 
     def __add__(self, other: FeatureCollection) -> FeatureCollection:
         features = cast(list[Feature], self.features) + cast(list[Feature], other.features)

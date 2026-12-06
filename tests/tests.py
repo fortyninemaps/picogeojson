@@ -12,7 +12,8 @@ import picogeojson.bbox as bbox
 from picogeojson.serializer import fixed_precision
 from picogeojson.geojson import GeoJSON
 
-from type_tests import ClosedRingTests, InvalidCoordTests, FuncTests, AfterTests, ValidatorTests
+from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatibilityTests,
+                        InvalidCoordTests, ValidatorTests)
 from geojson_tests import GeoJSONTests
 
 TESTDATA = "tests/"

@@ -1,4 +1,6 @@
+import pickle
 import unittest
+import weakref
 
 import picogeojson as pico
 from picogeojson import validators
@@ -67,6 +69,68 @@ class ClosedRingTests(unittest.TestCase):
             "coordinates": [[[[0, 0], [1, 0], [2, 1]]],
                             [[[-4,-4], [5,-6], [2, 10]]]]}""")
         self.assertClosed(geom)
+
+class GeometryCompatibilityTests(unittest.TestCase):
+
+    def test_converted_geometries_accept_iterators(self):
+        line = [(0, 0), (1, 0)]
+        ring = [(0, 0), (1, 0), (1, 1)]
+        cases = [
+            (pico.MultiPoint, line),
+            (pico.LineString, line),
+            (pico.MultiLineString, [line]),
+            (pico.Polygon, [ring]),
+            (pico.MultiPolygon, [[ring]]),
+        ]
+        for constructor, coordinates in cases:
+            with self.subTest(constructor=constructor):
+                self.assertEqual(constructor(iter(coordinates)), constructor(coordinates))
+
+    def test_comparison_repr_and_match_args(self):
+        first = pico.Feature(pico.Point((1, 2)), {}, id=1)
+        second = pico.Feature(pico.Point((1, 2)), {}, id=2)
+        self.assertLess(first, second)
+        self.assertEqual(repr(first), "Feature(geometry=Point(coordinates=(1, 2), crs=None), properties={})")
+
+        class CustomPoint(pico.Point):
+            pass
+
+        self.assertEqual(repr(CustomPoint((1, 2))), "CustomPoint(coordinates=(1, 2), crs=None)")
+
+        line = pico.LineString([(1, 2), (3, 4)])
+        self.assertEqual(repr(line), "LineString()")
+        match line:
+            case pico.LineString(coordinates, None):
+                self.assertEqual(coordinates, [(1, 2), (3, 4)])
+            case _:
+                self.fail("LineString did not match its positional fields")
+
+    def test_geometry_fields_remain_mutable_and_weak_referenceable(self):
+        point = pico.Point((1, 2))
+        ref = weakref.ref(point)
+        point.coordinates = [3, 4]
+        point.crs = pico.DEFAULTCRS
+        self.assertIs(ref(), point)
+        self.assertEqual(ref().coordinates, [3, 4])
+        self.assertIs(ref().crs, pico.DEFAULTCRS)
+
+    def test_pickle_round_trip_preserves_model_fields(self):
+        point = pico.Point((1, 2), pico.DEFAULTCRS)
+        point.extra = "transient"
+        feature = pico.Feature(point, {"kind": "test"}, 7, pico.DEFAULTCRS)
+        collection = pico.FeatureCollection([feature], pico.DEFAULTCRS)
+        restored = pickle.loads(pickle.dumps(collection))
+        self.assertEqual(restored, collection)
+        self.assertEqual(vars(restored.features[0].geometry), {})
+
+    def test_load_legacy_pickle_state(self):
+        expected = pico.Point((1, 2), pico.DEFAULTCRS)
+        for state in ((expected.coordinates, expected.crs),
+                      {"coordinates": expected.coordinates, "crs": expected.crs}):
+            with self.subTest(state=state):
+                restored = object.__new__(pico.Point)
+                restored.__setstate__(state)
+                self.assertEqual(restored, expected)
 
 class FuncTests(unittest.TestCase):
 
