@@ -67,6 +67,19 @@ class GeoJSONTests(unittest.TestCase):
             count += 1
         self.assertEqual(count, 4)
 
+    def test_extract_geometries_from_features(self):
+        point = Point((1, 2))
+        feature = Feature(point, None)
+        self.assertEqual(list(GeoJSON(feature).extract(Point)), [point])
+
+        nested_point = Point((3, 4))
+        line = LineString([(5, 6), (7, 8)])
+        nested = Feature(GeometryCollection([line, GeometryCollection([nested_point])]), {})
+        collection = GeoJSON(FeatureCollection([feature, Feature(None, None), nested]))
+        self.assertCountEqual(collection.extract(Point), [point, nested_point])
+        self.assertCountEqual(collection.points, [point, nested_point])
+        self.assertEqual(list(collection.linestrings), [line])
+
     def test_get_linestrings(self):
         result = GeoJSON(self.geometrycollection)
         count = 0
@@ -271,6 +284,22 @@ class GeoJSONTests(unittest.TestCase):
                 properties={"color": "blue"}
         )
         self.assertEqual(new.raw, expected)
+
+    def test_map_features_by_geometry_type_and_properties(self):
+        park = Feature(Point((1, 2)), {"kind": "park"})
+        school = Feature(Point((3, 4)), {"kind": "school"})
+        path = Feature(LineString([(5, 6), (7, 8)]), {"kind": "park"})
+        unlocated = Feature(None, {"kind": "park"})
+        result = GeoJSON(FeatureCollection([park, school, path, unlocated]))
+
+        def edit(feature):
+            return feature.map_properties(lambda _: {"edited": True})
+
+        self.assertEqual(result.map_features(edit, geometry_type=Point).raw.features,
+                         [edit(park), edit(school), path, unlocated])
+        updated = result.map_features(edit, geometry_type=Point, properties={"kind": "park"})
+        self.assertEqual(updated.raw.features, [edit(park), school, path, unlocated])
+        self.assertEqual(list(result.extract_features(Point, {"kind": "park"})), [park])
 
 
 if __name__ == "__main__":

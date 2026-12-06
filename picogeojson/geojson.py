@@ -19,13 +19,19 @@ class GeoJSON:
 
     def _geometry_getter(self, geom_type: type[_T]) -> Iterator[_T]:
         objs = [self.raw]
-        while len(objs) != 0:
+        while objs:
             obj = objs.pop()
-            if type(obj).__name__ == geom_type.__name__:
+            obj_type = type(obj).__name__
+            if obj_type == geom_type.__name__:
                 yield cast(_T, obj)
-            elif type(obj).__name__ == "GeometryCollection":
-                for geom in cast(GeometryCollection, obj).geometries:
-                    objs.append(geom)
+            elif obj_type == "GeometryCollection":
+                objs.extend(cast(GeometryCollection, obj).geometries)
+            elif obj_type == "FeatureCollection":
+                objs.extend(cast(FeatureCollection, obj).features)
+            elif obj_type == "Feature":
+                geometry = cast(Feature, obj).geometry
+                if geometry is not None:
+                    objs.append(geometry)
 
     def after(self, func: Callable[[GeoJSONValue], GeoJSONValue],
               cond: Callable[[GeoJSONValue], object] = true) -> GeoJSON:
@@ -41,14 +47,8 @@ class GeoJSON:
                      geometry_type: type[Geometry] | None = None,
                      properties: Mapping[str, object] | None = None) -> GeoJSON:
         def matches(obj: GeoJSONValue) -> bool:
-            if type(obj).__name__ != "Feature":
-                return False
-            feature = cast(Feature, obj)
-            return (
-                (geometry_type is None or
-                 cast(object, type(feature.geometry)) == geometry_type.__name__) and
-                (properties is None or propmatch(feature.properties, properties))
-            )
+            return (type(obj).__name__ == "Feature" and
+                    _feature_matches(cast(Feature, obj), geometry_type, properties))
         return self.after(cast(Callable[[GeoJSONValue], GeoJSONValue], func), matches)
 
     def extract(self, typ: type[_T], **kw: Any) -> Iterator[_T]:
@@ -68,20 +68,11 @@ class GeoJSON:
         if geometry_type is not None and not isinstance(geometry_type, type):
             raise TypeError("expected str geometry_type, got {}".format(type(geometry_type)))
 
-        objs = [self.raw]
-        while len(objs) != 0:
-            obj = objs.pop()
-            if type(obj).__name__ == "Feature":
-                feature = cast(Feature, obj)
-                typematch = geometry_type is None or (
-                    feature.geometry is not None and
-                    type(feature.geometry).__name__ == geometry_type.__name__
-                )
-                if typematch and (properties is None or propmatch(feature.properties, properties)):
-                    yield feature
-            elif type(obj).__name__ == "FeatureCollection":
-                for feat in cast(FeatureCollection, obj).features:
-                    objs.append(feat)
+        if type(self.raw).__name__ not in ("Feature", "FeatureCollection"):
+            return
+        for feature in self._geometry_getter(Feature):
+            if _feature_matches(feature, geometry_type, properties):
+                yield feature
 
     @property
     def points(self) -> Iterator[Point]:
@@ -106,6 +97,14 @@ class GeoJSON:
     @property
     def multipolygons(self) -> Iterator[MultiPolygon]:
         return self._geometry_getter(MultiPolygon)
+
+def _feature_matches(feature: Feature, geometry_type: type[Geometry] | None,
+                     properties: Mapping[str, object] | None) -> bool:
+    geometry = feature.geometry
+    if geometry_type is not None and (geometry is None or
+                                      type(geometry).__name__ != geometry_type.__name__):
+        return False
+    return properties is None or propmatch(feature.properties, properties)
 
 def propmatch(testing: Mapping[str, object] | None, required: Mapping[str, object]) -> bool:
     if testing is None:
