@@ -707,6 +707,23 @@ class OrientationTests(unittest.TestCase):
         self.assertFalse(pico.orientation.is_counterclockwise(
             [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0)]))
 
+    def test_winding_with_consecutive_repeated_vertices(self):
+        vertices = [(0, 0, 1), (0, 0, 2), (2, 0, 1), (2, 2, 1), (0, 2, 1)]
+        for start in range(len(vertices)):
+            with self.subTest(start=start):
+                rotated = vertices[start:] + vertices[:start]
+                ring = [*rotated, rotated[0]]
+                self.assertTrue(pico.orientation.is_counterclockwise(ring))
+                self.assertFalse(pico.orientation.is_counterclockwise(ring[::-1]))
+        self.assertFalse(pico.orientation.is_counterclockwise([(0, 0)] * 4))
+
+    def test_polygon_winding_preserves_repeated_vertices(self):
+        shell = [(0, 0), (0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]
+        hole = [(1, 1), (1, 1), (3, 1), (3, 3), (1, 3), (1, 1)]
+        expected = [shell, hole[::-1]]
+        self.assertEqual(pico.Polygon([shell, hole]).coordinates, expected)
+        self.assertEqual(pico.MultiPolygon([[shell, hole]]).coordinates, [expected])
+
 class BboxTests(unittest.TestCase):
 
     def test_coordinate_bbox_2d(self):

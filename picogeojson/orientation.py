@@ -6,15 +6,26 @@ def _isleft(p: Position, p0: Position, p1: Position) -> bool:
 
 # ensures that Polygon rings are counter-clockwise
 def is_counterclockwise(ring: LineCoordinates) -> bool:
-    incomplete_ring = ring[:-1]
-    xmin = incomplete_ring[-1][0]
-    ymin = incomplete_ring[-1][1]
-    imin = -1
-    for i, pt in enumerate(incomplete_ring[:-1]):
+    vertices = ring[:-1]
+    count = len(vertices)
+    corner = count - 1
+    xmin, ymin = vertices[corner][0], vertices[corner][1]
+    for i, pt in enumerate(vertices):
         if pt[1] < ymin or (pt[1] == ymin and pt[0] < xmin):
-            imin = i
+            corner = i
             ymin = pt[1]
             xmin = pt[0]
 
-    return _isleft(incomplete_ring[imin-1], incomplete_ring[imin], incomplete_ring[imin+1])
+    # Repeated horizontal positions have no direction, even if their heights differ.
+    previous = (corner - 1) % count
+    while previous != corner and vertices[previous][0] == xmin and vertices[previous][1] == ymin:
+        previous = (previous - 1) % count
+    if previous == corner:
+        return False
+
+    following = (corner + 1) % count
+    while vertices[following][0] == xmin and vertices[following][1] == ymin:
+        following = (following + 1) % count
+
+    return _isleft(vertices[previous], vertices[corner], vertices[following])
 
