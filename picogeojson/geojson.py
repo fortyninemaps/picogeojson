@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar, cast
 
@@ -18,9 +19,9 @@ class GeoJSON:
         return
 
     def _geometry_getter(self, geom_type: type[_T]) -> Iterator[_T]:
-        objs = [self.raw]
+        objs = deque([self.raw])
         while objs:
-            obj = objs.pop()
+            obj = objs.popleft()
             obj_type = type(obj).__name__
             if obj_type == geom_type.__name__:
                 yield cast(_T, obj)
