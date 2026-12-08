@@ -144,8 +144,9 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
 
     Touching the antimeridian may normalise seam longitudes without changing
     geometry type. Cutting polygons assumes the shorter longitude path along
-    each edge. A ring winding around a pole, a shell spanning a full turn, or
-    an ambiguous cut raises ValueError.
+    each edge. A ring winding once around a pole takes its enclosed side
+    from its direction, with filled area on its left. Cutting encodes the
+    cap with pole vertices. Ambiguous cuts raise ValueError.
     """
     return _antimeridian_cut(obj, None)
 

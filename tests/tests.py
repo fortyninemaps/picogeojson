@@ -911,9 +911,93 @@ class AntimerdianTests(unittest.TestCase):
         self.assertEqual(data["properties"], feature.properties)
         self.assertEqual(data["id"], feature.id)
 
-    def test_unsupported_polar_or_ambiguous_polygon(self):
+    def test_polar_caps_round_trip_without_bbox(self):
         cases = [
-            ([(0, 80), (120, 80), (-120, 80), (0, 80)], "winds around a pole"),
+            ([(0, 80), (120, 80), (-120, 81)], [-180, 80, 180, 90], (180, 80.5)),
+            ([(0, -80), (-120, -80), (120, -81)], [-180, -90, 180, -80], (180, -80.5)),
+        ]
+        for shell, bounds, seam in cases:
+            for start in range(len(shell)):
+                with self.subTest(shell=shell, start=start):
+                    polygon = pico.Polygon([shell[start:] + shell[:start]])
+                    self.assertEqual(bbox.geom_bbox(polygon), bounds)
+                    self.assertEqual(pico.todict(polygon, antimeridian_cutting=False)["bbox"], bounds)
+                    result = pico.antimeridian.antimeridian_cut(polygon)
+                    self.assertIsInstance(result, pico.Polygon)
+                    ring = result.coordinates[0]
+                    self.assertTrue(pico.orientation.is_counterclockwise(ring))
+                    self.assertIn(seam, ring)
+                    self.assertIn((-180, seam[1]), ring)
+                    self.assertTrue(all(abs(a[0] - b[0]) < 180 for a, b in zip(ring, ring[1:])))
+                    encoded = pico.tostring(polygon, write_bbox=False)
+                    self.assertNotIn("bbox", json.loads(encoded))
+                    decoded = pico.fromstring(encoded).raw
+                    self.assertEqual(pico.tostring(decoded, write_bbox=False), encoded)
+                    self.assertEqual(pico.todict(decoded)["bbox"], bounds)
+
+    def test_polar_cap_direction_survives_reading_uncut_coordinates(self):
+        shell = [(0, 81), (120, 80), (-120, 80), (0, 81)]
+        for ring, bounds in ((shell, [-180, 80, 180, 90]),
+                             (shell[::-1], [-180, -90, 180, 81])):
+            data = {"type": "Polygon", "coordinates": [ring]}
+            for geom in (pico.fromdict(data).raw, pico.fromstring(json.dumps(data)).raw):
+                self.assertEqual(pico.todict(geom)["bbox"], bounds)
+
+    def test_polar_cap_with_a_pole_winding_hole(self):
+        shell = [(0, 80), (120, 80), (-120, 80), (0, 80)]
+        hole = [(0, 85), (-120, 85), (120, 85), (0, 85)]
+        polygon = pico.Polygon([shell, hole])
+        result = pico.antimeridian.antimeridian_cut(polygon)
+        expected = [[(-180, 80), (-120, 80), (0, 80), (120, 80), (180, 80),
+                     (180, 85), (120, 85), (0, 85), (-120, 85), (-180, 85), (-180, 80)]]
+        self.assert_polygon_parts(pico.MultiPolygon([result.coordinates]), [expected])
+        for cutting in (None, False):
+            data = pico.todict(polygon, antimeridian_cutting=cutting, precision=2)
+            self.assertEqual(data["bbox"], [-180, 80, 180, 85])
+
+    def test_polar_cap_with_seam_crossing_and_pole_touching_holes(self):
+        shell = [(0, 80), (120, 80), (-120, 80)]
+        crossing = [(175, 83), (175, 87), (-175, 87), (-175, 83)]
+        touching = [(10, 85), (10, 90), (20, 90), (20, 85)]
+        result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell, crossing, touching]))
+        expected = [[(0, 80), (120, 80), (180, 80), (180, 83), (175, 83),
+                     (175, 87), (180, 87), (180, 90), (60, 90), (20, 90),
+                     (20, 85), (10, 85), (10, 90), (-60, 90), (-180, 90),
+                     (-180, 87), (-175, 87), (-175, 83), (-180, 83), (-180, 80),
+                     (-120, 80), (0, 80)]]
+        self.assert_polygon_parts(pico.MultiPolygon([result.coordinates]), [expected])
+
+    def test_polar_cap_defines_the_same_parts_after_ring_rotation(self):
+        shell = [(0, 75), (100, 73), (170, 69), (-170, 73), (175, 80),
+                 (-165, 84), (-115, 80)]
+        expected = [
+            [[(0, 75), (100, 73), (170, 69), (180, 71), (180, 77 + 2/3),
+              (175, 80), (180, 81), (180, 90), (60, 90), (-60, 90), (-180, 90),
+              (-180, 81), (-165, 84), (-115, 80), (0, 75)]],
+            [[(-180, 71), (-170, 73), (-180, 77 + 2/3), (-180, 71)]],
+        ]
+        for start in range(len(shell)):
+            with self.subTest(start=start):
+                result = pico.antimeridian.antimeridian_cut(pico.Polygon([shell[start:] + shell[:start]]))
+                self.assert_polygon_parts(result, expected)
+
+    def test_polar_cap_in_multipolygon_keeps_supplied_elevations(self):
+        cap = [[(0, 80, 1), (120, 80, 10), (-120, 80, 20)]]
+        other = [[(0, 0), (1, 0), (1, 1), (0, 0)]]
+        geom = pico.MultiPolygon([cap, other])
+        data = pico.todict(geom)
+        self.assertEqual(data["bbox"], [-180, 0, 1, 180, 90, 20])
+        self.assertEqual(data["coordinates"][1], other)
+        ring = data["coordinates"][0][0]
+        self.assertIn((180, 80, 15), ring)
+        self.assertIn((-180, 80, 15), ring)
+        self.assertTrue(all(len(point) == 2 for point in ring if point[1] == 90))
+
+    def test_unsupported_or_ambiguous_polygon_cut(self):
+        cases = [
+            ([(0, 80), (120, 80), (-120, 80), (0, 81), (120, 81), (-120, 81), (0, 80)],
+             "winds more than once"),
+            ([(0, 90), (120, 80), (-120, 80), (0, 90)], "passing through a pole"),
             ([(100, 0), (-80, 0), (-100, 10), (100, 0)], "ambiguous 180-degree edge"),
         ]
         for shell, message in cases:
@@ -998,6 +1082,31 @@ class OrientationTests(unittest.TestCase):
         self.assertEqual(pico.MultiPolygon([[shell, hole]]).coordinates, [expected])
 
 class BboxTests(unittest.TestCase):
+
+    def test_pole_touching_slice_keeps_its_longitude_bounds(self):
+        polygon = pico.Polygon([[(-20, 80), (30, 80), (5, 90), (-20, 80)]])
+        self.assertEqual(pico.todict(polygon)["bbox"], [-20, 80, 30, 90])
+        self.assertEqual(pico.todict(polygon, antimeridian_cutting=False)["bbox"], [-20, 80, 30, 90])
+
+    def test_polar_bbox_respects_inherited_crs_even_when_omitted(self):
+        shell = [(0, 81), (120, 80), (-120, 80), (0, 81)]
+        crs = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        projected = pico.Polygon([shell], crs)
+        self.assertEqual(projected.coordinates, [shell[::-1]])
+        collection = pico.FeatureCollection([
+            pico.Feature(pico.GeometryCollection([pico.Polygon([shell])]), None),
+            pico.Feature(pico.GeometryCollection([], DEFAULTCRS), None),
+        ], crs)
+        self.assertEqual(bbox.feature_collection_bbox(collection), [-120, 80, 120, 81])
+        for cutting in (None, False):
+            data = pico.todict(collection, write_crs=False, antimeridian_cutting=cutting)
+            self.assertEqual(data["bbox"], [-120, 80, 120, 81])
+            self.assertEqual(data["features"][0]["geometry"]["geometries"][0]["coordinates"],
+                             projected.coordinates)
+        collection.features[1].geometry.geometries.append(pico.Polygon([shell]))
+        self.assertEqual(bbox.feature_collection_bbox(collection), [-180, 80, 180, 90])
+        data = pico.todict(collection, write_crs=False, antimeridian_cutting=False)
+        self.assertEqual(data["bbox"], [-180, 80, 180, 90])
 
     def test_coordinate_bbox_2d(self):
         cs = [[i, j] for i in range(0, 30, 3) for j in range(10, -10, -2)]

@@ -9,14 +9,14 @@ import orjson
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Writable, WritablePath)
 from .antimeridian import antimeridian_cut, _cut_multipolygon, _split_line
-from .bbox import geojson_bbox
+from .bbox import _uncut_geojson_bbox, geojson_bbox
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
-from .polygon_clipping import _signed_area_twice
+from .polygon_clipping import _longitude_winding, _signed_area_twice
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
                     Geometry, GeometryCollection, LineString, MultiLineString,
-                    MultiPolygon, Polygon)
+                    MultiPolygon, Polygon, _planar_polygon_rings)
 from .validators import validate_coordinates
 
 
@@ -37,8 +37,8 @@ serializer_args = """
         None (default) cuts geometries spanning the dateline if they use CRS84
         or the implicit GeoJSON default. True also raises ValueError for
         unsupported CRSs. False disables cutting. A split can change the
-        geometry type. Cutting a polygon that winds around a pole or has an
-        ambiguous cut raises ValueError.
+        geometry type. Cutting encodes the enclosed pole of polar caps in
+        their coordinates. Ambiguous cuts raise ValueError.
 
     write_bbox
         Attempt to write a `bbox` member (default True).
@@ -131,6 +131,14 @@ class Serializer:
                 geom = antimeridian_cut(cast(Polygon, geom))
                 geometry_type = type(geom).__name__
                 validated_coordinates = geom.coordinates
+            elif not cut and crs is not None and (
+                isinstance(geom, (Polygon, MultiPolygon)) and not _supports_antimeridian_cutting(crs)
+            ):
+                if isinstance(geom, Polygon):
+                    validated_coordinates = _planar_polygon_rings(geom.coordinates)
+                else:
+                    validated_coordinates = [_planar_polygon_rings(polygon)
+                                             for polygon in geom.coordinates]
             coordinates = self.prepare_coords(validated_coordinates)
 
         if coordinates is not validated_coordinates:
@@ -138,10 +146,11 @@ class Serializer:
         if self.prepare_coords is not identity and geometry_type in ("Polygon", "MultiPolygon"):
             polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"
                         else (cast(PolygonCoordinates, coordinates),))
+            polar = self.antimeridian_cutting is False and _supports_antimeridian_cutting(crs)
             polygon_parts = [
-                [shell, *(hole for hole in holes if _has_rounded_area(hole))]
+                [shell, *(hole for hole in holes if _has_rounded_area(hole, polar))]
                 for shell, *holes in polygons
-                if _has_rounded_area(shell)
+                if _has_rounded_area(shell, polar)
             ]
             if not polygon_parts:
                 return self._geometry_collection_asdict(GeometryCollection([], geom.crs),
@@ -153,7 +162,7 @@ class Serializer:
                 coordinates = polygon_parts
 
         d: dict[str, Any] = {"type": geometry_type, "coordinates": coordinates}
-        self._add_bbox(d, root)
+        self._add_bbox(d, root, geom, crs)
         self._add_crs(d, crs, inherited_crs)
         return d
 
@@ -167,9 +176,11 @@ class Serializer:
         # Keep one fragment if the whole source line rounds to a single point.
         return noncollapsed or parts[:1]
 
-    def _add_bbox(self, data: dict[str, Any], root: bool) -> None:
+    def _add_bbox(self, data: dict[str, Any], root: bool, source: GeoJSONValue,
+                  crs: CRS | None) -> None:
         if root and self.write_bbox:
-            bb = geojson_bbox(data)
+            bb = (_uncut_geojson_bbox(data, source, crs) if self.antimeridian_cutting is False
+                  else geojson_bbox(data))
             if bb is not None:
                 data["bbox"] = bb
 
@@ -220,7 +231,7 @@ class Serializer:
         if feature.id is not None:
             d["id"] = feature.id
 
-        self._add_bbox(d, root)
+        self._add_bbox(d, root, feature, crs)
         self._add_crs(d, crs, inherited_crs, (member,) if member is not None else ())
         return d
 
@@ -234,7 +245,7 @@ class Serializer:
         d: dict[str, Any] = {"type": "GeometryCollection",
                              "geometries": members}
 
-        self._add_bbox(d, root)
+        self._add_bbox(d, root, coll, crs)
         self._add_crs(d, crs, inherited_crs, members)
         return d
 
@@ -248,7 +259,7 @@ class Serializer:
             features.append(member)
         d: dict[str, Any] = {"type": "FeatureCollection", "features": features}
 
-        self._add_bbox(d, root=True)
+        self._add_bbox(d, True, coll, coll.crs)
         self._add_crs(d, coll.crs, None, features)
         return d
 
@@ -286,11 +297,11 @@ def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool | 
             fobj.write(data)
 
 
-def _has_rounded_area(ring: LineCoordinates) -> bool:
+def _has_rounded_area(ring: LineCoordinates, polar: bool) -> bool:
     # Use exact decimal values so rounding onto a sloped line gives zero area.
     xy = [tuple(Fraction(value if isinstance(value, int) else str(value))
                 for value in point[:2]) for point in ring]
-    return _signed_area_twice(xy) != 0
+    return _signed_area_twice(xy) != 0 or (polar and _longitude_winding(ring) in (-1, 1))
 
 
 @overload

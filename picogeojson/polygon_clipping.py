@@ -1,9 +1,11 @@
 """ Planar clipping of unwrapped polygon rings against longitude strips. """
 
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from fractions import Fraction
+from itertools import pairwise
 from math import ceil, floor
+from operator import itemgetter
 from typing import TypeAlias
 
 from ._typing import LineCoordinates, PolygonCoordinates
@@ -14,16 +16,21 @@ _XY: TypeAlias = tuple[Fraction, Fraction]
 _Edge: TypeAlias = tuple[_XY, _XY]
 _Ring: TypeAlias = list[_Position]
 _Polygon: TypeAlias = list[_Ring]
+_Segment: TypeAlias = tuple[_Position, _Position]
+_longitude = itemgetter(0)
 
 
 def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     """ Cut normalised longitude/latitude rings at the antimeridian. """
     if (not any(_crosses_seam(a[0], b[0]) for ring in coordinates
-                for a, b in zip(ring, ring[1:]))
+                for a, b in pairwise(ring))
             or any(abs(p[0]) > 180 for ring in coordinates for p in ring)):
         return [coordinates]
 
-    shell = _unwrap(coordinates[0], exterior=True)
+    shell, pole = _unwrap(coordinates[0], exterior=True)
+    if pole:
+        return _clip_polar_cap(shell, pole, coordinates[1:])
+
     west = min(p[0] for p in shell)
     east = max(p[0] for p in shell)
     if east - west >= 360:
@@ -31,7 +38,9 @@ def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
 
     rings = [shell]
     for hole_coordinates in coordinates[1:]:
-        hole = _unwrap(hole_coordinates, exterior=False)
+        hole, hole_pole = _unwrap(hole_coordinates, exterior=False)
+        if hole_pole:
+            raise ValueError("a pole-winding hole requires a shell enclosing that pole")
         first = ceil((west - min(p[0] for p in hole)) / 360)
         last = floor((east - max(p[0] for p in hole)) / 360)
         if first != last:
@@ -44,7 +53,7 @@ def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     parts: list[PolygonCoordinates] = []
     for strip in range(floor((west + 180) / 360), ceil((east + 180) / 360)):
         offset = strip * 360
-        polygons = _clip_strip(rings, offset - 180, offset + 180)
+        polygons = _clip_strip(_ring_segments(rings), offset - 180, offset + 180)
         parts.extend(_wrap_polygons(polygons, offset))
     if not parts:
         raise ValueError("antimeridian cutting produced no polygon area")
@@ -52,16 +61,48 @@ def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
 
 
 def _crosses_seam(a: float, b: float) -> bool:
-    delta = abs(a - b)
+    try:
+        delta: float | Fraction = abs(a - b)
+    except TypeError:
+        delta = abs(Fraction(a) - Fraction(b))
     # A float subtraction can round to 180 from either side of the threshold.
     return delta > 180 or (delta == 180 and abs(Fraction(a) - Fraction(b)) > 180)
+
+
+def _longitude_winding(ring: LineCoordinates) -> int:
+    """Count directed turns under the shorter longitude path convention."""
+    # Rings wholly in one longitude hemisphere cannot wind around a pole.
+    # Check that common case without a Python-level loop over the edges.
+    if ring[0][0] >= 0:
+        if min(map(_longitude, ring)) >= 0:
+            return 0
+    elif max(map(_longitude, ring)) <= 0:
+        return 0
+
+    turns = 0
+    for a, b in pairwise(ring):
+        try:
+            delta: float | Fraction = b[0] - a[0]
+        except TypeError:
+            delta = Fraction(b[0]) - Fraction(a[0])
+        if delta == 180 or delta == -180:
+            delta = Fraction(b[0]) - Fraction(a[0])
+            if abs(delta) == 180:
+                return 0
+        if delta < -180:
+            turns += 1
+        elif delta > 180:
+            turns -= 1
+    if turns and any(abs(p[0]) > 180 or abs(p[1]) >= 90 for p in ring):
+        return 0
+    return turns
 
 
 def _shift(point: _Position, longitude_offset: int) -> _Position:
     return (point[0] + longitude_offset, *point[1:])
 
 
-def _unwrap(coordinates: LineCoordinates, exterior: bool) -> _Ring:
+def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
     # Exact predicates keep coincident crossings and very short edges distinct
     # while building the topology. Convert back to JSON numbers at the end.
     points = (tuple(map(Fraction, position)) for position in coordinates)
@@ -85,12 +126,52 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool) -> _Ring:
         previous = point
 
     if offset:
-        raise ValueError("cannot cut a polygon ring that winds around a pole")
+        if abs(offset) != 360:
+            raise ValueError("cannot cut a polygon ring that winds more than once around a pole")
+        if any(abs(point[1]) >= 90 for point in ring):
+            raise ValueError("cannot cut an implicitly wound ring passing through a pole")
+        if len(ring) < 4:
+            raise ValueError("cannot cut a polygon with a degenerate ring")
+        # The exterior has filled area on its left. A hole encloses the
+        # opposite side of its own directed boundary.
+        return ring, (offset if exterior else -offset) // 360
     area = _signed_area_twice(ring)
     if len(ring) < 4 or ring[0] != ring[-1] or area == 0:
         raise ValueError("cannot cut a polygon with a degenerate ring")
-    return ring if (area > 0) == exterior else ring[::-1]
+    return (ring if (area > 0) == exterior else ring[::-1]), 0
 
+
+def _clip_polar_cap(shell: _Ring, pole: int, holes: PolygonCoordinates) -> list[PolygonCoordinates]:
+    rings = [shell]
+    filled_pole = pole
+    for coordinates in holes:
+        hole, hole_pole = _unwrap(coordinates, exterior=False)
+        if hole_pole:
+            if hole_pole != filled_pole:
+                raise ValueError("a pole-winding hole requires a shell enclosing that pole")
+            filled_pole = 0
+        rings.append(hole)
+
+    polygons = _clip_strip(_polar_segments(rings), -180, 180, pole=filled_pole)
+    if not polygons:
+        raise ValueError("antimeridian cutting produced no polygon area")
+    return _wrap_polygons(polygons, 0)
+
+
+def _ring_segments(rings: Iterable[_Ring]) -> Iterator[_Segment]:
+    for ring in rings:
+        yield from pairwise(ring)
+
+
+def _polar_segments(rings: Sequence[_Ring]) -> Iterator[_Segment]:
+    # Project each edge into the canonical strip. A short edge meets at most
+    # two copies of the strip, even when its ring backtracks across the seam.
+    for a, b in _ring_segments(rings):
+        west, east = sorted((a[0], b[0]))
+        first = ceil((west - 180) / 360)
+        last = floor((east + 180) / 360)
+        for turn in range(first, last + 1):
+            yield _shift(a, -360 * turn), _shift(b, -360 * turn)
 
 def _signed_area_twice(ring: Sequence[_Position]) -> Fraction | int:
     return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:]))
@@ -125,11 +206,14 @@ def _at_longitude(a: _Position, b: _Position, longitude: int) -> _Position:
                                    for start, end in zip(a[1:], b[1:])))
 
 
-def _clip_strip(rings: Sequence[_Ring], west: int, east: int) -> list[_Polygon]:
+def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
+                pole: int = 0) -> list[_Polygon]:
     upward_seams: dict[int | Fraction, bool] = {west: False, east: True}
     positions: dict[_XY, _Position] = {}
     edges: list[_Edge] = []
     balance: Counter[_XY] = Counter()
+    pole_latitude = Fraction(90 * pole) if pole else None
+    pole_events: Counter[_XY] = Counter()
 
     def remember(point: _Position) -> _XY:
         xy = (point[0], point[1])
@@ -137,27 +221,51 @@ def _clip_strip(rings: Sequence[_Ring], west: int, east: int) -> list[_Polygon]:
             raise ValueError("conflicting polygon ordinates at a shared vertex")
         return xy
 
-    for ring in rings:
-        for a, b in zip(ring, ring[1:]):
-            if max(a[0], b[0]) < west or min(a[0], b[0]) > east:
-                continue
-            if a[0] == b[0] and a[0] in upward_seams:
-                # Rebuild seam edges from the winding imbalance. Retain the
-                # original vertices of edges with area on the strip side.
-                if (b[1] > a[1]) == upward_seams[a[0]]:
-                    remember(a)
-                    remember(b)
-                continue
-            clipped_start = (a if west <= a[0] <= east
-                             else _at_longitude(a, b, west if a[0] < west else east))
-            clipped_end = (b if west <= b[0] <= east
-                           else _at_longitude(a, b, west if b[0] < west else east))
-            if clipped_start[:2] == clipped_end[:2]:
-                continue
-            start, end = remember(clipped_start), remember(clipped_end)
+    for a, b in segments:
+        if max(a[0], b[0]) < west or min(a[0], b[0]) > east:
+            continue
+        if a[0] == b[0] and a[0] in upward_seams:
+            # Rebuild seam edges from the winding imbalance. Retain the
+            # original vertices of edges with area on the strip side.
+            if (b[1] > a[1]) == upward_seams[a[0]]:
+                remember(a)
+                remember(b)
+            continue
+        clipped_start = (a if west <= a[0] <= east
+                         else _at_longitude(a, b, west if a[0] < west else east))
+        clipped_end = (b if west <= b[0] <= east
+                       else _at_longitude(a, b, west if b[0] < west else east))
+        if clipped_start[:2] == clipped_end[:2]:
+            continue
+        start, end = remember(clipped_start), remember(clipped_end)
+        if pole_latitude is not None and start[1] == end[1] == pole_latitude:
+            left, right = sorted((start, end))
+            direction = pole if start == right else -pole
+            pole_events[left] += direction
+            pole_events[right] -= direction
+        else:
             edges.append((start, end))
             balance[start] -= 1
             balance[end] += 1
+
+    if pole_latitude is not None:
+        # Join the two vertical seams along the pole. Subdivide this edge
+        # so it survives another cut, and subtract any coincident hole edges.
+        corners = [(Fraction(lon), pole_latitude) for lon in (west, -60, 60, east)]
+        for corner in corners:
+            positions.setdefault(corner, corner)
+        pole_events[corners[0]] += 1
+        pole_events[corners[-1]] -= 1
+        flow = 0
+        for left, right in pairwise(sorted(xy for xy in positions if xy[1] == pole_latitude)):
+            flow += pole_events[left]
+            if flow == 1:
+                start, end = (right, left) if pole > 0 else (left, right)
+                edges.append((start, end))
+                balance[start] -= 1
+                balance[end] += 1
+            elif flow != 0:
+                raise ValueError("ambiguous polygon boundary along the pole")
 
     for seam, upward in upward_seams.items():
         vertices = sorted((xy for xy in positions if xy[0] == seam), reverse=not upward)

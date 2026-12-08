@@ -9,8 +9,10 @@ from typing import Any, Generic, TypeAlias, TypeVar, cast
 from . import validators
 from ._typing import (CRS, CoordinateTransform, FeatureID, LineCoordinates,
                       PolygonCoordinates, Position, Properties)
+from .crs import _supports_antimeridian_cutting
 from .orientation import is_counterclockwise
 from .funcs import true
+from .polygon_clipping import _longitude_winding
 
 _Visited = TypeVar("_Visited")
 _Result = TypeVar("_Result")
@@ -39,25 +41,43 @@ def close_rings_inplace(obj: _Rings) -> _Rings:
 def as_closed_lists(obj: Iterable[object]) -> list[Any]:
     return close_rings_inplace(as_nested_lists(obj))
 
-def _close_and_orient_ring(ring: list[Position], clockwise: bool) -> LineCoordinates:
+class _PoleWindingRing(list[Position]):
+    """A ring whose geographic direction differs from its planar winding."""
+
+
+def _close_and_orient_ring(ring: list[Position], clockwise: bool, geographic: bool) -> LineCoordinates:
     if tuple(ring[0]) != tuple(ring[-1]):
         ring.append(ring[0])
-    return ring[::-1] if clockwise is is_counterclockwise(ring) else ring
+    if clockwise is not is_counterclockwise(ring):
+        return ring
+    # Reversing a pole-winding ring would switch its enclosed pole.
+    if geographic and _longitude_winding(ring) in (-1, 1):
+        return _PoleWindingRing(ring)
+    return ring[::-1]
 
-def _prepare_polygon_rings(rings: list[list[Position]]) -> list[LineCoordinates]:
-    return [_close_and_orient_ring(ring, bool(i)) for i, ring in enumerate(rings)]
+def _prepare_polygon_rings(rings: list[list[Position]], geographic: bool) -> list[LineCoordinates]:
+    return [_close_and_orient_ring(ring, bool(i), geographic) for i, ring in enumerate(rings)]
 
-def polygon_converter(obj: Iterable[LineCoordinates]) -> list[LineCoordinates]:
+def polygon_converter(obj: Iterable[LineCoordinates], crs: CRS | None = None) -> list[LineCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
     rings = [list(ring) for ring in obj]
     validators.validate_coordinates("Polygon", rings, allow_open_rings=True)
-    return _prepare_polygon_rings(rings)
+    return _prepare_polygon_rings(rings, _supports_antimeridian_cutting(crs))
 
-def multipolygon_converter(obj: Iterable[PolygonCoordinates]) -> list[PolygonCoordinates]:
+def multipolygon_converter(obj: Iterable[PolygonCoordinates],
+                           crs: CRS | None = None) -> list[PolygonCoordinates]:
     """ Ensure that rings are closed and correctly oriented. """
     polygons = [[list(ring) for ring in polygon] for polygon in obj]
     validators.validate_coordinates("MultiPolygon", polygons, allow_open_rings=True)
-    return [_prepare_polygon_rings(polygon) for polygon in polygons]
+    geographic = _supports_antimeridian_cutting(crs)
+    return [_prepare_polygon_rings(polygon, geographic) for polygon in polygons]
+
+def _planar_polygon_rings(rings: PolygonCoordinates) -> PolygonCoordinates:
+    # An untagged geometry may inherit a projected CRS at write time.
+    if not any(isinstance(ring, _PoleWindingRing) for ring in rings):
+        return rings
+    return [ring[::-1] if isinstance(ring, _PoleWindingRing) and bool(i) is is_counterclockwise(ring)
+            else ring for i, ring in enumerate(rings)]
 
 class After(Generic[_Visited]):
     @recursive_repr()
@@ -148,7 +168,7 @@ class Polygon(After["Polygon"]):
     crs: CRS | None = field(default=None, repr=False)
 
     def __init__(self, coordinates: Iterable[LineCoordinates], crs: CRS | None = None) -> None:
-        self.coordinates = polygon_converter(coordinates)
+        self.coordinates = polygon_converter(coordinates, crs)
         self.crs = crs
 
     @classmethod
@@ -156,7 +176,7 @@ class Polygon(After["Polygon"]):
         """Validate and normalize coordinate arrays owned by the JSON decoder."""
         validators.validate_coordinates("Polygon", coordinates, allow_open_rings=True)
         polygon = cls.__new__(cls)
-        polygon.coordinates = _prepare_polygon_rings(coordinates)
+        polygon.coordinates = _prepare_polygon_rings(coordinates, _supports_antimeridian_cutting(crs))
         polygon.crs = crs
         return polygon
 
@@ -169,7 +189,7 @@ class MultiPolygon(After["MultiPolygon"]):
     crs: CRS | None = field(default=None, repr=False)
 
     def __init__(self, coordinates: Iterable[PolygonCoordinates], crs: CRS | None = None) -> None:
-        self.coordinates = multipolygon_converter(coordinates)
+        self.coordinates = multipolygon_converter(coordinates, crs)
         self.crs = crs
 
     @classmethod
@@ -178,7 +198,9 @@ class MultiPolygon(After["MultiPolygon"]):
         """Validate and normalize coordinate arrays owned by the JSON decoder."""
         validators.validate_coordinates("MultiPolygon", coordinates, allow_open_rings=True)
         multipolygon = cls.__new__(cls)
-        multipolygon.coordinates = [_prepare_polygon_rings(polygon) for polygon in coordinates]
+        geographic = _supports_antimeridian_cutting(crs)
+        multipolygon.coordinates = [_prepare_polygon_rings(polygon, geographic)
+                                    for polygon in coordinates]
         multipolygon.crs = crs
         return multipolygon
 
