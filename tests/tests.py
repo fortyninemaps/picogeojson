@@ -567,6 +567,48 @@ class SerializerTests(unittest.TestCase):
         s = self.serializer(coll)
         self.assertEqual(s.count('"crs"'), 1)
 
+    def test_serialize_feature_preserves_child_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        path = [(-100, 10), (100, 20)]
+        line = pico.LineString(path, crs=projected)
+        for parent_crs in (None, DEFAULTCRS):
+            with self.subTest(parent_crs=parent_crs):
+                feature = pico.Feature(line, {}, crs=parent_crs)
+                text = self.serializer(feature)
+                self.assertEqual(json.loads(text)["geometry"]["crs"], projected)
+                reread = pico.fromstring(text).raw
+                self.assertEqual(reread.geometry.crs, projected)
+                geometry = pico.todict(reread)["geometry"]
+                self.assertEqual(geometry["type"], "LineString")
+                self.assertEqual(geometry["coordinates"], [list(point) for point in path])
+                self.assertNotIn("crs", geometry)
+
+    def test_serialize_collection_keeps_crs_overrides_and_omits_duplicates(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        inherited = pico.LineString([(-100, 10), (100, 20)])
+        tagged = pico.LineString(inherited.coordinates, crs=DEFAULTCRS)
+        nested = pico.GeometryCollection([inherited, tagged], crs=projected)
+        outer = pico.GeometryCollection([nested], crs=projected)
+        feature = pico.Feature(outer, {}, crs=projected)
+        collection = pico.FeatureCollection([feature], crs=DEFAULTCRS)
+
+        data = pico.todict(collection, write_crs=True)
+        self.assertEqual(data["crs"], DEFAULTCRS)
+        member = data["features"][0]
+        self.assertEqual(member["crs"], projected)
+        self.assertNotIn("crs", member["geometry"])
+        nested_data = member["geometry"]["geometries"][0]
+        self.assertNotIn("crs", nested_data)
+        inherited_data, tagged_data = nested_data["geometries"]
+        self.assertNotIn("crs", inherited_data)
+        self.assertEqual(inherited_data["type"], "LineString")
+        self.assertEqual(tagged_data["crs"], DEFAULTCRS)
+        self.assertEqual(tagged_data["type"], "MultiLineString")
+
+        read = pico.fromdict(data).raw
+        read_nested = read.features[0].geometry.geometries[0]
+        self.assertEqual([line.crs for line in read_nested.geometries], [projected, DEFAULTCRS])
+
     def test_serialize_precision_point(self):
         pt = pico.Point((44.1234567, 17.0987654))
         ser = Serializer(precision=3)
@@ -1115,6 +1157,28 @@ class MergeBurstTests(unittest.TestCase):
         merged = merge(gms)
         self.assertEqual(type(merged).__name__, "FeatureCollection")
         self.assertEqual(len(merged.features), 4)
+
+    def test_merge_features_retains_inherited_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = pico.LineString([(-100, 10), (100, 20)])
+        inherited = pico.Feature(line, {"name": "original"}, id=1)
+        tagged = pico.Feature(pico.Point((1, 2)), {}, crs=DEFAULTCRS)
+        standalone = pico.Feature(pico.Point((3, 4)), {})
+        collection = pico.FeatureCollection([inherited, tagged], crs=projected)
+
+        merged = merge([collection, standalone])
+        copied, unchanged, final = merged.features
+        self.assertIsNone(inherited.crs)
+        self.assertIsNot(copied, inherited)
+        self.assertIs(copied.geometry, line)
+        self.assertEqual(copied.crs, projected)
+        self.assertEqual(copied.id, inherited.id)
+        self.assertEqual(copied.properties, inherited.properties)
+        self.assertIs(unchanged, tagged)
+        self.assertIs(final, standalone)
+        read = pico.fromstring(pico.tostring(merged, write_crs=True)).raw
+        self.assertEqual(read.features[0].geometry.crs, projected)
+        self.assertEqual(pico.todict(read)["features"][0]["geometry"]["type"], "LineString")
 
     def test_merge_featurecollections(self):
         fcs = [pico.FeatureCollection([

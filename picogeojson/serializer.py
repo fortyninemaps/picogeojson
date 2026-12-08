@@ -44,7 +44,8 @@ serializer_args = """
         Attempt to write a `bbox` member (default True).
 
     write_crs
-        Causes geometries and features to have a `crs` member (default False).
+        Writes legacy CRS declarations, including overrides on nested members
+        (default False).
 
     precision
         If set, rounds output coordinates and drops polygon parts and holes
@@ -89,10 +90,13 @@ class Serializer:
 
     def _geometry_member_asdict(self, geom: Geometry, inherited_crs: CRS | None) -> dict[str, Any]:
         if geom.crs is not None or inherited_crs is None:
-            return self.geojson_asdict(geom, root=False)
-        if isinstance(geom, GeometryCollection):
-            return self._geometry_collection_asdict(geom, root=True, crs=inherited_crs)
-        return self._coordinate_geometry_asdict(geom, root=False, crs=inherited_crs)
+            data = self.geojson_asdict(geom, root=False)
+        elif isinstance(geom, GeometryCollection):
+            data = self._geometry_collection_asdict(geom, root=True, crs=inherited_crs)
+        else:
+            data = self._coordinate_geometry_asdict(geom, root=False, crs=inherited_crs)
+        self._add_member_crs(data, geom.crs, inherited_crs)
+        return data
 
     def _coordinate_geometry_asdict(self, geom: CoordinateGeometry, root: bool,
                                     crs: CRS | None) -> dict[str, Any]:
@@ -170,6 +174,14 @@ class Serializer:
             if bb is not None:
                 data["bbox"] = bb
 
+    def _add_member_crs(self, data: dict[str, Any], crs: CRS | None,
+                        inherited_crs: CRS | None) -> None:
+        if self.write_crs and crs is not None:
+            if crs == inherited_crs:
+                data.pop("crs", None)
+            else:
+                data["crs"] = crs
+
     def feature_asdict(self, feature: Feature, root: bool = True) -> dict[str, Any]:
         return self._feature_asdict(feature, root, feature.crs)
 
@@ -203,11 +215,14 @@ class Serializer:
         return d
 
     def feature_collection_asdict(self, coll: FeatureCollection, root: bool = True) -> dict[str, Any]:
-        features = [
-            self.feature_asdict(f, root=False) if f.crs is not None or coll.crs is None
-            else self._feature_asdict(f, root=False, crs=coll.crs)
-            for f in coll.features
-        ]
+        features = []
+        for feature in coll.features:
+            if feature.crs is not None or coll.crs is None:
+                member = self.feature_asdict(feature, root=False)
+            else:
+                member = self._feature_asdict(feature, root=False, crs=coll.crs)
+            self._add_member_crs(member, feature.crs, coll.crs)
+            features.append(member)
         d: dict[str, Any] = {"type": "FeatureCollection", "features": features}
 
         self._add_bbox(d, root=True)

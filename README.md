@@ -43,8 +43,7 @@ geometries.
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 
-**`write_crs`**: *bool*: Write a non-standard `crs` member for non-WGS84
-longitude-latitude coordinates.
+**`write_crs`**: *bool*: Write legacy CRS metadata.
 
 **`precision`**: *int*: Restrict the number of decimal digits in the written
 coordinates (5 results in precision of 1 meter or better for longitude-latitude

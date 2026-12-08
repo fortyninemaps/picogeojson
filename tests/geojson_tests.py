@@ -80,6 +80,28 @@ class GeoJSONTests(unittest.TestCase):
         self.assertCountEqual(collection.points, [point, nested_point])
         self.assertEqual(list(collection.linestrings), [line])
 
+    def test_extract_uses_nearest_enclosing_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = LineString([(-100, 10), (100, 20)])
+        tagged = Point((1, 2), crs=DEFAULTCRS)
+        geometry = GeometryCollection([line, tagged], crs=projected)
+        feature = Feature(geometry, {"name": "example"}, id=1)
+        collection = GeoJSON(FeatureCollection([feature], crs=DEFAULTCRS))
+
+        for extracted in (next(collection.extract(LineString)), next(collection.linestrings)):
+            self.assertEqual(extracted.crs, projected)
+            self.assertEqual(extracted.coordinates, line.coordinates)
+            self.assertIsNot(extracted, line)
+        self.assertIs(next(collection.points), tagged)
+        self.assertIsNone(line.crs)
+
+        (extracted_feature,) = collection.extract_features(properties={"name": "example"})
+        self.assertEqual(extracted_feature.crs, DEFAULTCRS)
+        self.assertEqual(extracted_feature.id, feature.id)
+        self.assertIs(extracted_feature.geometry, geometry)
+        self.assertIsNot(extracted_feature, feature)
+        self.assertIsNone(feature.crs)
+
     def test_get_linestrings(self):
         result = GeoJSON(self.geometrycollection)
         count = 0

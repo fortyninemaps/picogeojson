@@ -4,10 +4,11 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar, cast
 
+from ._typing import CRS
 from .funcs import true
 from .types import (Point, MultiPoint, LineString, MultiLineString, Polygon,
                     MultiPolygon, Feature, FeatureCollection, Geometry,
-                    GeometryCollection, GeoJSONValue)
+                    GeometryCollection, GeoJSONValue, _with_inherited_crs)
 
 
 _T = TypeVar("_T", bound=GeoJSONValue)
@@ -19,20 +20,21 @@ class GeoJSON:
         return
 
     def _geometry_getter(self, geom_type: type[_T]) -> Iterator[_T]:
-        objs = deque([self.raw])
+        objs: deque[tuple[GeoJSONValue, CRS | None]] = deque([(self.raw, None)])
         while objs:
-            obj = objs.popleft()
+            obj, inherited_crs = objs.popleft()
+            crs = obj.crs if obj.crs is not None else inherited_crs
             obj_type = type(obj).__name__
             if obj_type == geom_type.__name__:
-                yield cast(_T, obj)
+                yield _with_inherited_crs(cast(_T, obj), inherited_crs)
             elif obj_type == "GeometryCollection":
-                objs.extend(cast(GeometryCollection, obj).geometries)
+                objs.extend((geometry, crs) for geometry in cast(GeometryCollection, obj).geometries)
             elif obj_type == "FeatureCollection":
-                objs.extend(cast(FeatureCollection, obj).features)
+                objs.extend((feature, crs) for feature in cast(FeatureCollection, obj).features)
             elif obj_type == "Feature":
                 geometry = cast(Feature, obj).geometry
                 if geometry is not None:
-                    objs.append(geometry)
+                    objs.append((geometry, crs))
 
     def after(self, func: Callable[[GeoJSONValue], GeoJSONValue],
               cond: Callable[[GeoJSONValue], object] = true) -> GeoJSON:

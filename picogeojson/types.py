@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from reprlib import recursive_repr
 from typing import Any, Generic, TypeAlias, TypeVar, cast
@@ -290,3 +291,11 @@ class FeatureCollection(After["GeoJSONValue"]):
 
 
 GeoJSONValue: TypeAlias = Geometry | Feature | FeatureCollection
+_GeoJSON = TypeVar("_GeoJSON", bound=GeoJSONValue)
+
+
+def _with_inherited_crs(obj: _GeoJSON, inherited_crs: CRS | None) -> _GeoJSON:
+    if obj.crs is None and inherited_crs is not None:
+        obj = copy(obj)
+        obj.crs = inherited_crs
+    return obj

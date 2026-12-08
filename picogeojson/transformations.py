@@ -1,12 +1,12 @@
 import itertools
 from collections.abc import Iterable, Iterator
-from copy import copy
 from typing import cast
 
 from ._typing import CRS
 from .types import (Point, MultiPoint, LineString, MultiLineString,
                     Polygon, MultiPolygon, GeometryCollection,
-                    Feature, FeatureCollection, Geometry, GeoJSONValue)
+                    Feature, FeatureCollection, Geometry, GeoJSONValue,
+                    _with_inherited_crs)
 
 def merge(items: Iterable[GeoJSONValue]) -> GeoJSONValue:
     """ Combine a list of GeoJSON objects into the single most specific type
@@ -75,7 +75,9 @@ def merge(items: Iterable[GeoJSONValue]) -> GeoJSONValue:
             if type(item).__name__ == "Feature":
                 features.append(cast(Feature, item))
             else:
-                features.extend(cast(FeatureCollection, item).features)
+                collection = cast(FeatureCollection, item)
+                features.extend(_with_inherited_crs(feature, collection.crs)
+                                for feature in collection.features)
         return FeatureCollection(features)
     else:
         raise TypeError("no rule to merge {}".format(set(type(g).__name__ for g in items)))
@@ -113,10 +115,7 @@ def _burst(item: GeoJSONValue, inherited_crs: CRS | None) -> Iterator[Point | Li
             yield Polygon(polygon, crs=crs)
 
     else:
-        member = cast(Point | LineString | Polygon | Feature, item)
-        if member.crs is None and crs is not None:
-            member = copy(member)
-            member.crs = crs
-        yield member
+        yield _with_inherited_crs(cast(Point | LineString | Polygon | Feature, item),
+                                  inherited_crs)
 
 
