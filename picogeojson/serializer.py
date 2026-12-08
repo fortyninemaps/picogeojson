@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from os import PathLike
@@ -44,8 +44,9 @@ serializer_args = """
         Attempt to write a `bbox` member (default True).
 
     write_crs
-        Writes legacy CRS declarations, including overrides on nested members
-        (default False).
+        False omits CRS metadata. True writes legacy CRS declarations at the
+        highest shared scope. None (default) writes alternative CRSs and any
+        overrides needed to preserve the effective CRS of nested members.
 
     precision
         If set, rounds output coordinates and drops polygon parts and holes
@@ -64,7 +65,7 @@ class Serializer:
 
     {}"""
     def __init__(self, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
-                 write_crs: bool = False, precision: int | None = None) -> None:
+                 write_crs: bool | None = None, precision: int | None = None) -> None:
         self.antimeridian_cutting = antimeridian_cutting
         self.write_bbox = write_bbox
         self.write_crs = write_crs
@@ -86,20 +87,18 @@ class Serializer:
             return self.geometry_collection_asdict(geom)
         if isinstance(geom, FeatureCollection):
             return self.feature_collection_asdict(geom)
-        return self._coordinate_geometry_asdict(geom, root, geom.crs)
+        return self._coordinate_geometry_asdict(geom, root, None)
 
     def _geometry_member_asdict(self, geom: Geometry, inherited_crs: CRS | None) -> dict[str, Any]:
-        if geom.crs is not None or inherited_crs is None:
-            data = self.geojson_asdict(geom, root=False)
-        elif isinstance(geom, GeometryCollection):
-            data = self._geometry_collection_asdict(geom, root=True, crs=inherited_crs)
-        else:
-            data = self._coordinate_geometry_asdict(geom, root=False, crs=inherited_crs)
-        self._add_member_crs(data, geom.crs, inherited_crs)
-        return data
+        if inherited_crs is None or (self.write_crs is False and geom.crs is not None):
+            return self.geojson_asdict(geom, root=False)
+        if isinstance(geom, GeometryCollection):
+            return self._geometry_collection_asdict(geom, root=True, inherited_crs=inherited_crs)
+        return self._coordinate_geometry_asdict(geom, root=False, inherited_crs=inherited_crs)
 
     def _coordinate_geometry_asdict(self, geom: CoordinateGeometry, root: bool,
-                                    crs: CRS | None) -> dict[str, Any]:
+                                    inherited_crs: CRS | None) -> dict[str, Any]:
+        crs = geom.crs if geom.crs is not None else inherited_crs
         cut = self.antimeridian_cutting
         if cut is None:
             cut = _supports_antimeridian_cutting(crs)
@@ -145,7 +144,8 @@ class Serializer:
                 if _has_rounded_area(shell)
             ]
             if not polygon_parts:
-                return self.geometry_collection_asdict(GeometryCollection([], geom.crs), root)
+                return self._geometry_collection_asdict(GeometryCollection([], geom.crs),
+                                                        root, inherited_crs)
             if original_type == "Polygon" and len(polygon_parts) == 1:
                 geometry_type = "Polygon"
                 coordinates = polygon_parts[0]
@@ -154,8 +154,7 @@ class Serializer:
 
         d: dict[str, Any] = {"type": geometry_type, "coordinates": coordinates}
         self._add_bbox(d, root)
-        if root and self.write_crs and (geom.crs is not None):
-            d["crs"] = geom.crs
+        self._add_crs(d, crs, inherited_crs)
         return d
 
     def _prepare_line_parts(self, coordinates: LineCoordinates) -> list[LineCoordinates]:
@@ -174,22 +173,47 @@ class Serializer:
             if bb is not None:
                 data["bbox"] = bb
 
-    def _add_member_crs(self, data: dict[str, Any], crs: CRS | None,
-                        inherited_crs: CRS | None) -> None:
-        if self.write_crs and crs is not None:
-            if crs == inherited_crs:
-                data.pop("crs", None)
-            else:
-                data["crs"] = crs
+    def _add_crs(self, data: dict[str, Any], crs: CRS | None, inherited_crs: CRS | None,
+                 members: Sequence[dict[str, Any]] = ()) -> None:
+        if self.write_crs is False:
+            return
+
+        # Each member has already omitted the CRS it inherits from this object.
+        # Matching declarations can move up one level with their overrides intact.
+        if len(members) == 1:
+            shared_crs = members[0].get("crs")
+            if shared_crs is not None:
+                crs = shared_crs
+                del members[0]["crs"]
+        elif members:
+            shared_crs = members[0].get("crs")
+            if shared_crs is None and crs is None and self.write_crs is True:
+                shared_crs = next((member["crs"] for member in members if "crs" in member), None)
+            if shared_crs is not None:
+                fallback = crs
+                if fallback is None and _supports_antimeridian_cutting(shared_crs):
+                    fallback = shared_crs
+                if all(member.get("crs", fallback) == shared_crs for member in members):
+                    crs = shared_crs
+                    for member in members:
+                        member.pop("crs", None)
+
+        if crs is not None and crs != inherited_crs and (
+            self.write_crs or not _supports_antimeridian_cutting(crs)
+            or not _supports_antimeridian_cutting(inherited_crs)
+        ):
+            data["crs"] = crs
 
     def feature_asdict(self, feature: Feature, root: bool = True) -> dict[str, Any]:
-        return self._feature_asdict(feature, root, feature.crs)
+        return self._feature_asdict(feature, root, None)
 
-    def _feature_asdict(self, feature: Feature, root: bool, crs: CRS | None) -> dict[str, Any]:
+    def _feature_asdict(self, feature: Feature, root: bool, inherited_crs: CRS | None) -> dict[str, Any]:
+        crs = feature.crs if feature.crs is not None else inherited_crs
         geometry = feature.geometry
+        member = self._geometry_member_asdict(geometry, crs) if geometry is not None else None
         d: dict[str, Any] = {
             "type": "Feature",
-            "geometry": self._geometry_member_asdict(geometry, crs) if geometry is not None else None,
+            "geometry": member,
             "properties": feature.properties,
         }
 
@@ -197,42 +221,40 @@ class Serializer:
             d["id"] = feature.id
 
         self._add_bbox(d, root)
-        if root and self.write_crs and (feature.crs is not None):
-            d["crs"] = feature.crs
+        self._add_crs(d, crs, inherited_crs, (member,) if member is not None else ())
         return d
 
     def geometry_collection_asdict(self, coll: GeometryCollection, root: bool = True) -> dict[str, Any]:
-        return self._geometry_collection_asdict(coll, root, coll.crs)
+        return self._geometry_collection_asdict(coll, root, None)
 
     def _geometry_collection_asdict(self, coll: GeometryCollection, root: bool,
-                                    crs: CRS | None) -> dict[str, Any]:
+                                    inherited_crs: CRS | None) -> dict[str, Any]:
+        crs = coll.crs if coll.crs is not None else inherited_crs
+        members = [self._geometry_member_asdict(g, crs) for g in coll.geometries]
         d: dict[str, Any] = {"type": "GeometryCollection",
-             "geometries": [self._geometry_member_asdict(g, crs) for g in coll.geometries]}
+                             "geometries": members}
 
         self._add_bbox(d, root)
-        if root and self.write_crs and (coll.crs is not None):
-            d["crs"] = coll.crs
+        self._add_crs(d, crs, inherited_crs, members)
         return d
 
     def feature_collection_asdict(self, coll: FeatureCollection, root: bool = True) -> dict[str, Any]:
         features = []
         for feature in coll.features:
-            if feature.crs is not None or coll.crs is None:
+            if coll.crs is None or (self.write_crs is False and feature.crs is not None):
                 member = self.feature_asdict(feature, root=False)
             else:
-                member = self._feature_asdict(feature, root=False, crs=coll.crs)
-            self._add_member_crs(member, feature.crs, coll.crs)
+                member = self._feature_asdict(feature, root=False, inherited_crs=coll.crs)
             features.append(member)
         d: dict[str, Any] = {"type": "FeatureCollection", "features": features}
 
         self._add_bbox(d, root=True)
-        if root and self.write_crs and (coll.crs is not None):
-            d["crs"] = coll.crs
+        self._add_crs(d, coll.crs, None, features)
         return d
 
 @docstring_insert(serializer_args)
 def todict(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
-           write_crs: bool = False, precision: int | None = None) -> dict[str, Any]:
+           write_crs: bool | None = None, precision: int | None = None) -> dict[str, Any]:
     """ Build a GeoJSON representation of *geom*.
     {} """
     s = Serializer(antimeridian_cutting, write_bbox, write_crs, precision)
@@ -240,7 +262,7 @@ def todict(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, writ
 
 @docstring_insert(serializer_args)
 def tostring(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, write_bbox: bool = True,
-             write_crs: bool = False, precision: int | None = None) -> str:
+             write_crs: bool | None = None, precision: int | None = None) -> str:
     """ Encode *geom* as GeoJSON.
     {} """
     s = Serializer(antimeridian_cutting, write_bbox, write_crs, precision)
@@ -248,7 +270,7 @@ def tostring(geom: GeoJSONValue, *, antimeridian_cutting: bool | None = None, wr
 
 @docstring_insert(serializer_args)
 def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool | None = None,
-           write_bbox: bool = True, write_crs: bool = False,
+           write_bbox: bool = True, write_crs: bool | None = None,
            precision: int | None = None) -> None:
     """ Write *geom* as GeoJSON.
     {} """

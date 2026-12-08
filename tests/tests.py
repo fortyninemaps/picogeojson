@@ -575,7 +575,9 @@ class SerializerTests(unittest.TestCase):
             with self.subTest(parent_crs=parent_crs):
                 feature = pico.Feature(line, {}, crs=parent_crs)
                 text = self.serializer(feature)
-                self.assertEqual(json.loads(text)["geometry"]["crs"], projected)
+                written = json.loads(text)
+                self.assertEqual(written["crs"], projected)
+                self.assertNotIn("crs", written["geometry"])
                 reread = pico.fromstring(text).raw
                 self.assertEqual(reread.geometry.crs, projected)
                 geometry = pico.todict(reread)["geometry"]
@@ -590,24 +592,74 @@ class SerializerTests(unittest.TestCase):
         nested = pico.GeometryCollection([inherited, tagged], crs=projected)
         outer = pico.GeometryCollection([nested], crs=projected)
         feature = pico.Feature(outer, {}, crs=projected)
-        collection = pico.FeatureCollection([feature], crs=DEFAULTCRS)
+        geographic = pico.Feature(pico.Point((1, 2)), {})
+        collection = pico.FeatureCollection([feature, geographic], crs=DEFAULTCRS)
 
-        data = pico.todict(collection, write_crs=True)
-        self.assertEqual(data["crs"], DEFAULTCRS)
-        member = data["features"][0]
-        self.assertEqual(member["crs"], projected)
-        self.assertNotIn("crs", member["geometry"])
-        nested_data = member["geometry"]["geometries"][0]
-        self.assertNotIn("crs", nested_data)
-        inherited_data, tagged_data = nested_data["geometries"]
-        self.assertNotIn("crs", inherited_data)
-        self.assertEqual(inherited_data["type"], "LineString")
-        self.assertEqual(tagged_data["crs"], DEFAULTCRS)
-        self.assertEqual(tagged_data["type"], "MultiLineString")
+        for write_crs in (None, True):
+            with self.subTest(write_crs=write_crs):
+                data = pico.todict(collection, write_crs=write_crs)
+                self.assertEqual(data.get("crs"), DEFAULTCRS if write_crs else None)
+                member, geographic_data = data["features"]
+                self.assertNotIn("crs", geographic_data)
+                self.assertEqual(member["crs"], projected)
+                self.assertNotIn("crs", member["geometry"])
+                nested_data = member["geometry"]["geometries"][0]
+                self.assertNotIn("crs", nested_data)
+                inherited_data, tagged_data = nested_data["geometries"]
+                self.assertNotIn("crs", inherited_data)
+                self.assertEqual(inherited_data["type"], "LineString")
+                self.assertEqual(tagged_data["crs"], DEFAULTCRS)
+                self.assertEqual(tagged_data["type"], "MultiLineString")
 
-        read = pico.fromdict(data).raw
-        read_nested = read.features[0].geometry.geometries[0]
-        self.assertEqual([line.crs for line in read_nested.geometries], [projected, DEFAULTCRS])
+                read = pico.fromdict(data).raw
+                read_nested = read.features[0].geometry.geometries[0]
+                self.assertEqual([line.crs for line in read_nested.geometries], [projected, DEFAULTCRS])
+
+    def test_serialize_hoists_common_crs_through_nested_collections(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        left = pico.Point((1, 2), crs=projected)
+        right = pico.Point((3, 4), crs=projected)
+        nested = pico.GeometryCollection([left, pico.GeometryCollection([right])])
+        collection = pico.FeatureCollection([pico.Feature(nested, {}), pico.Feature(right, {})])
+
+        for write_crs in (None, True):
+            with self.subTest(write_crs=write_crs):
+                text = pico.tostring(collection, write_crs=write_crs)
+                self.assertEqual(text.count('"crs"'), 1)
+                self.assertEqual(json.loads(text)["crs"], projected)
+                read = pico.fromstring(text)
+                self.assertEqual([point.crs for point in read.points], [projected] * 3)
+
+        self.assertNotIn('"crs"', pico.tostring(collection, write_crs=False))
+        self.assertIsNone(collection.crs)
+        self.assertIsNone(nested.crs)
+
+    def test_serialize_hoists_crs84_with_implicitly_geographic_members(self):
+        collection = pico.GeometryCollection([
+            pico.Point((1, 2)),
+            pico.Point((3, 4), crs=DEFAULTCRS),
+            pico.Point((5, 6), crs=DEFAULTCRS),
+        ])
+        explicit = pico.todict(collection, write_crs=True)
+        self.assertEqual(explicit["crs"], DEFAULTCRS)
+        self.assertTrue(all("crs" not in member for member in explicit["geometries"]))
+        self.assertNotIn('"crs"', pico.tostring(collection))
+
+    def test_serialize_default_mode_preserves_alternative_crs(self):
+        alternative = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        unknown = {"type": "name", "properties": {"name": "example:custom"}}
+        for crs, expected in ((None, None), (DEFAULTCRS, None),
+                              (alternative, alternative), (unknown, unknown)):
+            with self.subTest(crs=crs):
+                point = pico.Point((1, 2), crs=crs)
+                dictionary = pico.todict(point)
+                self.assertEqual(dictionary.get("crs"), expected)
+                self.assertEqual(json.loads(Serializer()(point)).get("crs"), expected)
+                self.assertEqual(json.loads(pico.tostring(point)).get("crs"), expected)
+
+                output = io.StringIO()
+                pico.tofile(point, output)
+                self.assertEqual(json.loads(output.getvalue()).get("crs"), expected)
 
     def test_serialize_precision_point(self):
         pt = pico.Point((44.1234567, 17.0987654))

@@ -43,7 +43,10 @@ geometries.
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 
-**`write_crs`**: *bool*: Write legacy CRS metadata.
+**`write_crs`**: *bool | None*. Whether to force or prevent the writing of
+legacy CRS declarations. By default, CRS declarations are only written on
+geometetries with an explicit CRS that isn't known to be compatible with
+`urn:ogc:def:crs:OGC::CRS84`.
 
 **`precision`**: *int*: Restrict the number of decimal digits in the written
 coordinates (5 results in precision of 1 meter or better for longitude-latitude
