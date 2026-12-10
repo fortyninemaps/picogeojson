@@ -5,7 +5,7 @@ from typing import Any, cast
 from ._typing import (CRS, Coordinates, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Position)
 from .crs import _supports_antimeridian_cutting
-from .polygon_clipping import _crosses_seam, _longitude_winding
+from .polygon_clipping import _crosses_seam, _is_world_frame, _longitude_winding
 from .types import Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection
 
 def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
@@ -36,6 +36,18 @@ def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
                             box[ndim + 1] = max(box[ndim + 1], 90)
                         else:
                             box[1] = min(box[1], -90)
+                elif len(polygon) > 1 and _is_world_frame(polygon[0]):
+                    if geometry_type == "MultiPolygon":
+                        # A hole can lower one member's upper latitude. Combine
+                        # individual boxes so its neighbours keep their extents.
+                        return _combine_bboxes(_coordinate_bbox("Polygon", part, polar=True)
+                                               for part in polygons)
+                    for hole in polygon[1:]:
+                        winding = _longitude_winding(hole)
+                        if winding == -1:  # removes the north cap
+                            box[ndim + 1] = max(point[1] for point in hole)
+                        elif winding == 1:  # removes the south cap
+                            box[1] = min(point[1] for point in hole)
     return box
 
 def geom_bbox(geom: Geometry) -> list[float] | None:

@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from functools import cache
-from itertools import islice, pairwise
+from itertools import chain, islice, pairwise
 from math import ceil, floor
 from numbers import Rational
 from operator import itemgetter
@@ -28,7 +28,9 @@ _JSON_INT_MAX = (1 << 64) - 1
 def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     """ Cut normalised longitude/latitude rings at the antimeridian. """
     shell_ring = coordinates[0]
-    if (shell_ring[0][1] in (-90, 90) or shell_ring[0][0] in (-180, 180)) and _is_world_frame(shell_ring):
+    world_frame = ((shell_ring[0][1] in (-90, 90) or shell_ring[0][0] in (-180, 180))
+                   and _is_world_frame(shell_ring))
+    if world_frame:
         refined = _subdivide_frame(shell_ring)
         if refined is not shell_ring:
             coordinates = [refined, *coordinates[1:]]
@@ -38,8 +40,8 @@ def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
         return [coordinates]
 
     shell, pole = _unwrap(coordinates[0], exterior=True)
-    if pole:
-        return _clip_polar_cap(shell, pole, coordinates)
+    if pole or world_frame:
+        return _clip_full_longitude(shell, pole, coordinates)
 
     west = min(p[0] for p in shell)
     east = max(p[0] for p in shell)
@@ -173,7 +175,7 @@ def _shift(point: _Position, longitude_offset: int) -> _Position:
     return (point[0] + longitude_offset, *point[1:])
 
 
-def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
+def _unwrap(coordinates: LineCoordinates, exterior: bool, *, allow_half_turn: bool = False) -> tuple[_Ring, int]:
     # Exact predicates keep coincident crossings and very short edges distinct
     # while building the topology. Convert back to JSON numbers at the end.
     points = (tuple(map(Fraction, position)) for position in coordinates)
@@ -183,7 +185,7 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
     offset = 0
     for point in points:
         delta = point[0] - previous[0]
-        if abs(delta) == 180:
+        if abs(delta) == 180 and not allow_half_turn:
             raise ValueError("cannot cut a polygon with an ambiguous 180-degree edge")
         if delta > 180:
             offset -= 360
@@ -212,18 +214,30 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
     return (ring if (area > 0) == exterior else ring[::-1]), 0
 
 
-def _clip_polar_cap(shell: _Ring, pole: int, coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
-    rings = [shell]
-    filled_pole = pole
+def _clip_full_longitude(shell: _Ring, pole: int, coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
+    """Cut a polar cap or a literal world frame and its holes in the same strip."""
+    rings = [shell] if pole else []
+    literal_holes = []
+    filled_poles = [pole] if pole else [-1, 1]
     for hole_coordinates in coordinates[1:]:
-        hole, hole_pole = _unwrap(hole_coordinates, exterior=False)
+        # A literal hole may contain a 180-degree edge even when another
+        # hole in the frame needs cutting. Its coordinates already fit the strip.
+        literal = not pole and not any(_crosses_seam(a[0], b[0]) for a, b in pairwise(hole_coordinates))
+        hole, hole_pole = _unwrap(hole_coordinates, exterior=False, allow_half_turn=literal)
+        if not pole and any(not -90 <= point[1] <= 90 for point in hole):
+            raise ValueError("polygon hole lies outside its world frame")
         if hole_pole:
-            if hole_pole != filled_pole:
+            if hole_pole not in filled_poles:
                 raise ValueError("a pole-winding hole requires a shell enclosing that pole")
-            filled_pole = 0
-        rings.append(hole)
+            filled_poles.remove(hole_pole)
+        if literal:
+            literal_holes.append(hole)
+        else:
+            rings.append(hole)
 
-    polygons = _clip_strip(_polar_segments(rings), -180, 180, pole=filled_pole)
+    segments = chain(_periodic_segments(rings), _ring_segments(literal_holes))
+    polygons = _clip_strip(segments, -180, 180, poles=filled_poles,
+                           frame=None if pole else shell)
     if not polygons:
         raise ValueError("antimeridian cutting produced no polygon area")
     return _wrap_polygons(polygons, 0, _output_number_converter(coordinates))
@@ -234,7 +248,7 @@ def _ring_segments(rings: Iterable[_Ring]) -> Iterator[_Segment]:
         yield from pairwise(ring)
 
 
-def _polar_segments(rings: Sequence[_Ring]) -> Iterator[_Segment]:
+def _periodic_segments(rings: Sequence[_Ring]) -> Iterator[_Segment]:
     # Project each edge into the canonical strip. A short edge meets at most
     # two copies of the strip, even when its ring backtracks across the seam.
     for a, b in _ring_segments(rings):
@@ -278,12 +292,12 @@ def _at_longitude(a: _Position, b: _Position, longitude: int) -> _Position:
 
 
 def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
-                pole: int = 0) -> list[_Polygon]:
+                poles: Sequence[int] = (), frame: _Ring | None = None) -> list[_Polygon]:
     upward_seams: dict[int | Fraction, bool] = {west: False, east: True}
     positions: dict[_XY, _Position] = {}
     edges: list[_Edge] = []
     balance: Counter[_XY] = Counter()
-    pole_latitude = Fraction(90 * pole) if pole else None
+    pole_sides = {Fraction(90 * pole): pole for pole in poles}
     pole_events: Counter[_XY] = Counter()
 
     def remember(point: _Position) -> _XY:
@@ -309,8 +323,9 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
         if clipped_start[:2] == clipped_end[:2]:
             continue
         start, end = remember(clipped_start), remember(clipped_end)
-        if pole_latitude is not None and start[1] == end[1] == pole_latitude:
+        if pole_sides and start[1] == end[1] and start[1] in pole_sides:
             left, right = sorted((start, end))
+            pole = pole_sides[start[1]]
             direction = pole if start == right else -pole
             pole_events[left] += direction
             pole_events[right] -= direction
@@ -319,14 +334,21 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
             balance[start] -= 1
             balance[end] += 1
 
-    if pole_latitude is not None:
+    if frame is not None:
+        # The frame is already cut. Keep its vertices on surviving intervals.
+        # A hole endpoint supplies the ordinates where a notch meets the frame.
+        for point in frame:
+            positions.setdefault((point[0], point[1]), point)
+
+    for pole_latitude, pole in pole_sides.items():
         # Join the two vertical seams along the pole. Subdivide this edge
         # so it survives another cut, and subtract any coincident hole edges.
-        corners = [(Fraction(lon), pole_latitude) for lon in (west, -60, 60, east)]
-        for corner in corners:
-            positions.setdefault(corner, corner)
-        pole_events[corners[0]] += 1
-        pole_events[corners[-1]] -= 1
+        if frame is None:
+            for lon in (west, -60, 60, east):
+                corner = (Fraction(lon), pole_latitude)
+                positions.setdefault(corner, corner)
+        pole_events[(Fraction(west), pole_latitude)] += 1
+        pole_events[(Fraction(east), pole_latitude)] -= 1
         flow = 0
         for left, right in pairwise(sorted(xy for xy in positions if xy[1] == pole_latitude)):
             flow += pole_events[left]

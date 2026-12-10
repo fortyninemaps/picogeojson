@@ -1024,10 +1024,71 @@ class AntimerdianTests(unittest.TestCase):
         result = pico.todict(pico.Polygon([split]))["coordinates"][0]
         self.assertTrue(all(abs(a[0] - b[0]) < 180 for a, b in zip(result, result[1:])))
 
-        bare = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
-        crossing_hole = [(175, -5), (175, 5), (-175, 5), (-175, -5)]
-        with self.assertRaisesRegex(ValueError, "full turn"):
-            pico.todict(pico.Polygon([bare, crossing_hole]))
+    def test_world_frame_with_crossing_hole(self):
+        frame = [(-180, -90), (180, -90), (180, 0, 999), (180, 90), (-180, 90)]
+        crossing = [(175, -5, 10), (175, 5, 30), (-175, 5, 50), (-175, -5, 70)]
+        interior = [(-90, -2), (-90, 2), (90, 2), (90, -2), (-90, -2)]
+        boundary = [(-180, -90), (-60, -90), (60, -90), (180, -90),
+                    (180, -5, 40), (175, -5, 10), (175, 5, 30), (180, 5, 40),
+                    (180, 90), (60, 90), (-60, 90), (-180, 90),
+                    (-180, 5, 40), (-175, 5, 50), (-175, -5, 70), (-180, -5, 40),
+                    (-180, -90)]
+        for vertices in (crossing, crossing[::-1]):
+            for i in range(len(vertices)):
+                hole = vertices[i:] + vertices[:i]
+                source = pico.Polygon([frame, hole, interior])
+                cut = pico.antimeridian.antimeridian_cut(source)
+                self.assertIsInstance(cut, pico.Polygon)
+                self.assert_polygon_parts(pico.MultiPolygon([cut.coordinates]), [[boundary, interior]])
+                self.assertEqual(pico.todict(source)["bbox"], [-180, -90, 10, 180, 90, 70])
+                wire = pico.tostring(source, write_bbox=False)
+                self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+                self.assertEqual(len(pico.todict(source, antimeridian_cutting=False)["coordinates"]), 3)
+
+    def test_world_frame_with_concave_crossing_hole(self):
+        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        hole = [(170, -10), (-165, -10), (-165, 10), (170, 10),
+                (170, 5), (-170, 5), (-170, -5), (170, -5)]
+        source = pico.Polygon([frame, hole])
+        cut = pico.antimeridian.antimeridian_cut(source)
+        self.assertIsInstance(cut, pico.MultiPolygon)
+        areas = [sum(a[0]*b[1] - a[1]*b[0] for a, b in zip(ring, ring[1:])) / 2
+                 for (ring,) in cut.coordinates]
+        self.assertEqual(sorted(areas), [100, 64400])
+        self.assertEqual(pico.todict(source)["bbox"], [-180, -90, 180, 90])
+        self.assertEqual(pico.antimeridian.antimeridian_cut(cut), cut)
+
+    def test_world_frame_holes_can_remove_either_pole(self):
+        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        north = [(0, 75), (-120, 80), (120, 75)]
+        south = [(0, -70), (120, -69), (-120, -69)]
+        crossing = [(175, -5), (175, 5), (-175, 5), (-175, -5)]
+        for holes, bounds in (([north], [-180, -90, 180, 80]),
+                              ([south], [-180, -70, 180, 90]),
+                              ([north, south, crossing], [-180, -70, 180, 80])):
+            source = pico.Polygon([frame, *holes])
+            for cutting in (None, True, False):
+                self.assertEqual(pico.todict(source, antimeridian_cutting=cutting)["bbox"], bounds)
+            self.assertEqual(bbox.geom_bbox(source), bounds)
+            wire = pico.tostring(source, write_bbox=False)
+            self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+        other = [[(0, 82), (5, 82), (5, 85)]]
+        multi = pico.MultiPolygon([[frame, north, south], other])
+        for cutting in (None, False):
+            self.assertEqual(pico.todict(multi, antimeridian_cutting=cutting)["bbox"], [-180, -70, 180, 85])
+
+    def test_world_frame_with_holes_crossing_the_seam_at_both_poles(self):
+        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        top = [(175, 85), (175, 90), (-175, 90), (-175, 85)]
+        bottom = [(170, -85), (-170, -85), (-170, -90), (170, -90)]
+        source = pico.Polygon([frame, top, bottom])
+        boundary = [(-180, -85), (-170, -85), (-170, -90), (-60, -90),
+                    (60, -90), (170, -90), (170, -85), (180, -85),
+                    (180, 85), (175, 85), (175, 90), (60, 90), (-60, 90),
+                    (-175, 90), (-175, 85), (-180, 85), (-180, -85)]
+        cut = pico.antimeridian.antimeridian_cut(source)
+        self.assertIsInstance(cut, pico.Polygon)
+        self.assert_polygon_parts(pico.MultiPolygon([cut.coordinates]), [[boundary]])
 
     def test_winding_shell_with_one_pole_contact(self):
         for sign in (1, -1):
