@@ -39,7 +39,8 @@ All of the serialization functions accept the following options:
 **`antimeridian_cutting`**: *bool | None*. The default (`None`) cuts geometries
 at the 180th meridian if they use a supported CRS (e.g. CRS84). `True` also
 raises `ValueError` for unsupported CRSs. `False` disables cutting for all
-geometries.
+geometries. Cutting preserves an explicit world rectangle and supports a
+once-winding ring with one isolated pole contact. [Polygon clipping design](docs/polygon-clipping.md)
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 

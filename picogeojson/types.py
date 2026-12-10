@@ -320,4 +320,9 @@ def _with_inherited_crs(obj: _GeoJSON, inherited_crs: CRS | None) -> _GeoJSON:
     if obj.crs is None and inherited_crs is not None:
         obj = copy(obj)
         obj.crs = inherited_crs
+        if isinstance(obj, (Polygon, MultiPolygon)) and not _supports_antimeridian_cutting(inherited_crs):
+            if isinstance(obj, Polygon):
+                obj.coordinates = list(_planar_polygon_rings(obj.coordinates))
+            else:
+                obj.coordinates = [_planar_polygon_rings(polygon) for polygon in obj.coordinates]
     return obj

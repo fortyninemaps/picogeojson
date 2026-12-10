@@ -1,7 +1,11 @@
-from ._typing import LineCoordinates, Position
+from collections.abc import Sequence
+from fractions import Fraction
+
+from ._typing import LineCoordinates
 
 
-def _isleft(p: Position, p0: Position, p1: Position) -> bool:
+def _isleft(p: Sequence[float | Fraction], p0: Sequence[float | Fraction],
+            p1: Sequence[float | Fraction]) -> bool:
     return ((p1[0]-p0[0])*(p[1]-p0[1]) - (p[0]-p0[0])*(p1[1]-p0[1])) > 0
 
 # ensures that Polygon rings are counter-clockwise
@@ -27,5 +31,10 @@ def is_counterclockwise(ring: LineCoordinates) -> bool:
     while vertices[following][0] == xmin and vertices[following][1] == ymin:
         following = (following + 1) % count
 
-    return _isleft(vertices[previous], vertices[corner], vertices[following])
+    before, at, after = vertices[previous], vertices[corner], vertices[following]
+    try:
+        return _isleft(before, at, after)
+    except (ArithmeticError, TypeError):
+        # Decimal and float coordinates are comparable but cannot be subtracted.
+        return _isleft(*((Fraction(p[0]), Fraction(p[1])) for p in (before, at, after)))
 
