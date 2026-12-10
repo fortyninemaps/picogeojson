@@ -39,12 +39,7 @@ All of the serialization functions accept the following options:
 **`antimeridian_cutting`**: *bool | None*. The default (`None`) cuts geometries
 at the 180th meridian if they use a supported CRS (e.g. CRS84). `True` also
 raises `ValueError` for unsupported CRSs. `False` disables cutting for all
-geometries. Geographic polygons can touch both poles, spiral through several
-turns, and have holes that cross the antimeridian. Cutting follows the shorter
-longitude step along each edge and keeps the literal direction of an exact
-180° step. An intermediate vertex can specify a longer route. An explicit
-rectangle spanning both seam sides represents the full band between its parallels.
-[Polygon clipping design](docs/polygon-clipping.md)
+geometries.
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 
