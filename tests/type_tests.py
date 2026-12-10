@@ -389,25 +389,12 @@ class AfterTests(unittest.TestCase):
 
 class ValidatorTests(unittest.TestCase):
 
-    def test_depth1(self):
-        with self.assertRaises(TypeError):
-            validators.depth1(None, None, 1)
-
-    def test_depth2(self):
-        with self.assertRaises(TypeError):
-            validators.depth2(None, None, (1, 2))
-
-    def test_depth3(self):
-        with self.assertRaises(TypeError):
-            validators.depth3(None,
-                              None,
-                              [(1, 2), (3, 4), (0, 0), (1, 2)])
-
-    def test_depth4(self):
-        with self.assertRaises(TypeError):
-            validators.depth4(None,
-                              None,
-                              [[(1, 2), (3, 4), (0, 0), (1, 2)]])
+    def test_coordinate_nesting(self):
+        ring = [(1, 2), (3, 4), (0, 0), (1, 2)]
+        for geometry_type, coordinates in (("Point", 1), ("LineString", (1, 2)),
+                                           ("Polygon", ring), ("MultiPolygon", [ring])):
+            with self.subTest(geometry_type=geometry_type), self.assertRaises(TypeError):
+                validators.validate_coordinates(geometry_type, coordinates)
 
     def test_feature_contains_geometry(self):
         f = pico.Feature(pico.Point((1, 2)), {})

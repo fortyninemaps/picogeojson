@@ -1,67 +1,39 @@
 # Implements antimeridian cutting
+from fractions import Fraction
+from itertools import pairwise
 from typing import cast, overload
 
 from ._typing import CRS, LineCoordinates, Position
 from .crs import _require_antimeridian_cutting_crs
 from .orientation import is_counterclockwise
-from .polygon_clipping import clip_polygon, clip_polygons
+from .polygon_clipping import clip_polygon, clip_polygons, crosses_seam
 from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
                     GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
 
-def _seg_crosses(x0: float, x1: float) -> bool:
-    return abs(x0-x1) > 180
-
-def contains(poly0: LineCoordinates, poly1: LineCoordinates) -> bool:
-    """ Does poly0 contain poly1?
-    As an initial implementation, returns True if any vertex of poly1 is within
-    poly0.
-    """
-    # check for bounding box overlap
-    bb0 = (min(p[0] for p in poly0), min(p[1] for p in poly0),
-           max(p[0] for p in poly0), max(p[1] for p in poly0))
-    bb1 = (min(p[0] for p in poly1), min(p[1] for p in poly1),
-           max(p[0] for p in poly1), max(p[1] for p in poly1))
-    if ((bb0[0] > bb1[2])
-            or (bb0[2] < bb1[0])
-            or (bb0[1] > bb1[3])
-            or (bb0[3] < bb1[1])):
-        return False
-
-    # check each vertex
-    def _isleft(p: Position, p0: Position, p1: Position) -> bool:
-        return ((p1[0]-p0[0])*(p[1]-p0[1]) - (p[0]-p0[0])*(p1[1]-p0[1])) > 0
-
-    for p in poly1:
-        wn = 0
-        for i in range(len(poly0)-1):
-            p0 = poly0[i]
-            p1 = poly0[i+1]
-            if p0[1] <= p[1] < p1[1]:       # upward crossing
-                if _isleft(p, p0, p1):
-                    wn += 1
-            elif p0[1] >= p[1] > p1[1]:
-                if not _isleft(p, p0, p1):
-                    wn -= 1
-        if wn != 0:
-            return True
-    return False
-
-def _crosses_antimeridian(coordinates: LineCoordinates) -> bool:
-    """ Determines whether a geometry or feature crosses the antimeridian by
-    searching exhaustively.
-    """
-    for c0, c1 in zip(coordinates[:-1], coordinates[1:]):
-        if _seg_crosses(c0[0], c1[0]):
-            return True
-    return False
 
 def _seam_towards(seam: float, longitude: float) -> float:
-    return -seam if _seg_crosses(seam, longitude) else seam
+    return -seam if crosses_seam(seam, longitude) else seam
+
+
+def _crossing_ordinates(start: Position, end: Position, seam: int) -> tuple[float, ...]:
+    to_seam = abs(seam - start[0])
+    from_seam = abs(-seam - end[0])
+    try:
+        span = to_seam + from_seam
+        return tuple((from_seam * a + to_seam * b) / span for a, b in zip(start[1:], end[1:]))
+    except TypeError:
+        # Decimal and float operands cannot be mixed. Compute their common
+        # interpolation parameter from the original longitudes.
+        distance = abs(Fraction(seam) - Fraction(start[0]))
+        t = distance / (distance + abs(-seam - Fraction(end[0])))
+        return tuple(float(Fraction(a) + t * (Fraction(b) - Fraction(a))) for a, b in zip(start[1:], end[1:]))
+
 
 def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
     """ Split a line with longitudes in [-180, 180] into continuous parts. """
-    if not _crosses_antimeridian(coordinates) or any(abs(p[0]) > 180 for p in coordinates):
+    if (not any(crosses_seam(a[0], b[0]) for a, b in pairwise(coordinates))
+            or any(abs(p[0]) > 180 for p in coordinates)):
         return [coordinates]
 
     start = coordinates[0]
@@ -86,13 +58,9 @@ def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
                     part = [(seam, *start[1:])]
             part.append(end)
             leading_seam = False
-        elif _seg_crosses(start[0], end[0]):
+        elif crosses_seam(start[0], end[0]):
             seam = 180 if start[0] > 0 else -180
-            to_seam = abs(seam - start[0])
-            from_seam = abs(-seam - end[0])
-            span = to_seam + from_seam
-            crossing = tuple((from_seam * a + to_seam * b) / span
-                             for a, b in zip(start[1:], end[1:]))
+            crossing = _crossing_ordinates(start, end, seam)
             part.append((seam, *crossing))
             parts.append(part)
             part = [(-seam, *crossing), end]
@@ -148,7 +116,7 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     Each shore of a strip can make any number of turns. A ring winding
     once around a pole takes its enclosed side from its direction, with
     filled area on its left. Cutting encodes the cap with pole vertices.
-    A cut that cannot preserve the topology at binary64 precision raises
+    A cut that cannot preserve the topology at float precision raises
     ValueError.
     """
     return _antimeridian_cut(obj, None)

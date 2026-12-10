@@ -1,8 +1,10 @@
 import json
+from fractions import Fraction
 from math import inf, nextafter, ulp
 import unittest
 
 import picogeojson as pico
+from picogeojson.clipping_precision import place_seam_latitudes
 
 
 class ClippingHeightTests(unittest.TestCase):
@@ -45,6 +47,17 @@ class ClippingHeightTests(unittest.TestCase):
 
 
 class SeamEventPlacementTests(unittest.TestCase):
+    def test_refining_a_shared_contact_leaves_the_input_ring_intact(self):
+        seam_y = Fraction(1, 3)
+        contact = (175, seam_y / 2)
+        shore = [(170, 0), (180, seam_y), (180, 2), (170, 0)]
+        neighbour = [contact, (174, 0), (175, 0), contact]
+        polygons = [[[tuple(map(Fraction, p)) for p in ring]] for ring in (shore, neighbour)]
+
+        refined, _ = place_seam_latitudes(polygons, pinned=())
+        self.assertEqual(refined[0][0], [shore[0], contact, *shore[1:]])
+        self.assertEqual(polygons, [[shore], [neighbour]])
+
     def test_generated_crossing_can_move_past_its_exact_float(self):
         u = ulp(1.)
         strip = [(170, 1), (-170, 1 + u), (170, 1 + u), (170, 1)]

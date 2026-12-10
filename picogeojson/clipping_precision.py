@@ -1,4 +1,4 @@
-"""Choose binary64 seam latitudes while preserving the clipped boundary graph."""
+"""Round seam latitudes to floats while preserving the clipped boundary graph."""
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -7,22 +7,21 @@ from functools import cache
 from itertools import pairwise
 from math import inf, nextafter
 
-from .clipping_topology import VertexIndex
+from .clipping_topology import VertexIndex, XY
 
 
-_XY = tuple[Fraction, Fraction]
-_Polygon = Sequence[Sequence[tuple[Fraction, ...]]]
+ExactPolygon = list[list[tuple[Fraction, ...]]]
 
 
-def certify_conversion(source: Sequence[_Polygon], target: Sequence[_Polygon]) -> None:
-    """Check the embedding while moving longitude, then latitude, to binary64."""
+def certify_conversion(source: Sequence[ExactPolygon], target: Sequence[ExactPolygon]) -> None:
+    """Check the embedding while rounding longitude, then latitude, to floats."""
     for moving_axis in (0, 1):
-        positions: dict[_XY, Fraction] = {}
-        edges: set[tuple[_XY, _XY]] = set()
-        for old_polygon, new_polygon in zip(source, target):
-            for old_ring, new_ring in zip(old_polygon, new_polygon):
+        positions: dict[XY, Fraction] = {}
+        edges: set[tuple[XY, XY]] = set()
+        for old_polygon, new_polygon in zip(source, target, strict=True):
+            for old_ring, new_ring in zip(old_polygon, new_polygon, strict=True):
                 ring = []
-                for old, new in zip(old_ring, new_ring):
+                for old, new in zip(old_ring, new_ring, strict=True):
                     # Each phase moves only the second coordinate in this chart.
                     p = (old[1], old[0]) if moving_axis == 0 else (new[0], old[1])
                     goal = new[moving_axis]
@@ -61,9 +60,9 @@ def certify_conversion(source: Sequence[_Polygon], target: Sequence[_Polygon]) -
                         raise ValueError("cannot preserve polygon topology at floating-point precision")
 
 
-def node_seam_contacts(ring: list[tuple[Fraction, ...]], vertices: VertexIndex,
-                       meridians: tuple[int, ...] = (-180, 180), *,
-                       pinned: set[Fraction] | None = None) -> list[tuple[Fraction, ...]]:
+def _node_seam_contacts(ring: list[tuple[Fraction, ...]], vertices: VertexIndex,
+                        meridians: tuple[int, ...], *,
+                        pinned: set[Fraction] | None = None) -> list[tuple[Fraction, ...]]:
     """Retain fixed contacts along edges whose seam latitude will move."""
     refined = [ring[0]]
     for a, b in pairwise(ring):
@@ -77,7 +76,7 @@ def node_seam_contacts(ring: list[tuple[Fraction, ...]], vertices: VertexIndex,
     return refined if len(refined) != len(ring) else ring
 
 
-def _preserves_incidence(vertices: VertexIndex, start: _XY, seam: Fraction,
+def _preserves_incidence(vertices: VertexIndex, start: XY, seam: Fraction,
                          y: Fraction, target: Fraction) -> bool:
     # Rotating the segment from (seam,y) to (seam,target) sweeps out a
     # triangle. A fixed vertex on or inside it would change incidence.
@@ -95,33 +94,41 @@ def _preserves_incidence(vertices: VertexIndex, start: _XY, seam: Fraction,
     return True
 
 
-def seam_latitudes(polygons: Sequence[list[list[tuple[Fraction, ...]]]], offset: int,
-                   vertices: VertexIndex | None = None, *, meridians: tuple[int, ...] | None = None,
-                   pinned: Iterable[Fraction] | None = None) -> dict[Fraction, float]:
-    """Place seam events, retaining authored positions and noding any newly movable shores."""
-    boundaries = (offset - 180, offset + 180) if meridians is None else meridians
+def needs_seam_rounding(polygon: ExactPolygon, meridians: tuple[int, ...] = (-180, 180)) -> bool:
+    return any(p[0] in meridians and p[1] != float(p[1]) for ring in polygon for p in ring)
+
+
+def place_seam_latitudes(
+    polygons: list[ExactPolygon], *, pinned: Iterable[Fraction], meridians: tuple[int, ...] = (-180, 180),
+) -> tuple[list[ExactPolygon], dict[Fraction, float]]:
+    """Return the exact parts with any required contact vertices and their shared latitude overrides."""
+    moving = [i for i, polygon in enumerate(polygons) if needs_seam_rounding(polygon, meridians)]
+    if not moving:
+        return polygons, {}
+
+    vertices = VertexIndex((p[0], p[1]) for poly in polygons for ring in poly for p in ring
+                           if p[0] not in meridians)
+    refined = polygons.copy()
+    for i in moving:
+        refined[i] = [_node_seam_contacts(ring, vertices, meridians) for ring in polygons[i]]
     try:
-        return _seam_assignment(polygons, boundaries, vertices)
+        return refined, _seam_assignment(refined, meridians, vertices)
     except ValueError:
-        if pinned is None:
-            raise
         fixed = {Fraction(-90), Fraction(90), *pinned}
         # An exactly representable generated intersection can move if its
         # original latitude leaves too little room for a nearby crossing.
-        if not any(p[0] in boundaries and p[1] not in fixed and p[1] == float(p[1])
+        if not any(p[0] in meridians and p[1] not in fixed and p[1] == float(p[1])
                    for poly in polygons for ring in poly for p in ring):
             raise
 
-    index = vertices if vertices is not None else VertexIndex(
-        (p[0], p[1]) for poly in polygons for ring in poly for p in ring if p[0] not in boundaries)
-    for polygon in polygons:
-        polygon[:] = [node_seam_contacts(ring, index, boundaries, pinned=fixed) for ring in polygon]
-    return _seam_assignment(polygons, boundaries, index, fixed)
+    refined = [[_node_seam_contacts(ring, vertices, meridians, pinned=fixed) for ring in poly]
+               for poly in polygons]
+    return refined, _seam_assignment(refined, meridians, vertices, fixed)
 
 
-def _seam_assignment(polygons: Sequence[_Polygon], boundaries: tuple[int, ...],
-                     vertices: VertexIndex | None, pinned: set[Fraction] | None = None) -> dict[Fraction, float]:
-    neighbors: defaultdict[Fraction, list[tuple[_XY, Fraction]]] = defaultdict(list)
+def _seam_assignment(polygons: Sequence[ExactPolygon], boundaries: tuple[int, ...],
+                     vertices: VertexIndex, pinned: set[Fraction] | None = None) -> dict[Fraction, float]:
+    neighbors: defaultdict[Fraction, list[tuple[XY, Fraction]]] = defaultdict(list)
     for polygon in polygons:
         for ring in polygon:
             for a, b in pairwise(ring):
@@ -133,10 +140,6 @@ def _seam_assignment(polygons: Sequence[_Polygon], boundaries: tuple[int, ...],
                     neighbors[b[1]].append(((a[0], a[1]), b[0]))
 
     moving = {y for y in neighbors if y != float(y) or (pinned is not None and y not in pinned)}
-    if not moving:
-        return {}
-    index = vertices if vertices is not None else VertexIndex(
-        (p[0], p[1]) for poly in polygons for ring in poly for p in ring if p[0] not in boundaries)
 
     @cache
     def safe(y: Fraction, value: float) -> bool:
@@ -145,7 +148,7 @@ def _seam_assignment(polygons: Sequence[_Polygon], boundaries: tuple[int, ...],
         if y not in moving:
             return False
         candidate = Fraction(value)
-        return (-90 < value < 90 and all(_preserves_incidence(index, start, side, y, candidate)
+        return (-90 < value < 90 and all(_preserves_incidence(vertices, start, side, y, candidate)
                                          for start, side in neighbors[y]))
 
     events = sorted(neighbors)

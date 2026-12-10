@@ -5,7 +5,7 @@ from typing import Any, cast
 from ._typing import (CRS, Coordinates, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Position)
 from .crs import _supports_antimeridian_cutting
-from .polygon_clipping import (_crosses_seam, _longitude_winding, frame_latitudes,
+from .polygon_clipping import (crosses_seam, _longitude_winding, frame_latitudes,
                                longitude_coverage, prepare_polygon)
 from .types import Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection
 
@@ -33,7 +33,7 @@ def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
 
 def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> list[float]:
     ndim = len(box) // 2
-    if not _crosses_seam(box[0], box[ndim]):
+    if not crosses_seam(box[0], box[ndim]):
         return box
     pole, covers_all = longitude_coverage(polygon[0])
     if not covers_all:
@@ -68,7 +68,7 @@ def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> l
                  for a, b in zip(hole, hole[1:])):
             # Holes with boundary intervals on a limiting parallel can remove
             # the entire parallel. Bound the surviving exterior cycles.
-            parts = prepare_polygon(polygon)[1]
+            parts = prepare_polygon(polygon).exact_parts
             if parts is not None:
                 latitudes = [p[1] for part in parts for p in part[0]]
                 for axis, value in ((1, min(latitudes)), (ndim + 1, max(latitudes))):

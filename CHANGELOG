@@ -1,3 +1,10 @@
+Unreleased
+- LineStrings and Polygons now agree on whether an edge crosses the
+  antimeridian when its longitude difference rounds to 180 degrees.
+- Removed antimeridian.contains and validators.depth1 through validators.depth4.
+  Use validators.validate_coordinates(geometry_type, coordinates) for
+  geometry-specific coordinate validation.
+
 0.7.0 - Major and non-backward compatible changes
 - dump/dumps/load/loads compatibility functions jettisoned
 - Result renamed Map, and returned by Deserializer

@@ -4,11 +4,10 @@ from math import isfinite
 from numbers import Rational, Real
 from typing import Any, TypeAlias, cast
 
-from ._typing import LineCoordinates, MultiPolygonCoordinates, PolygonCoordinates, Position
+from ._typing import MultiPolygonCoordinates, PolygonCoordinates
 
 _CoordinateLevel: TypeAlias = tuple[str, str, int]
 _POSITION = ("Position", "ordinates", 2)
-_ARRAY = ("Coordinate array", "members", 1)
 _RING = ("Linear ring", "positions", 3)
 _POLYGON = ("Polygon", "rings", 1)
 
@@ -71,18 +70,6 @@ def validate_coordinates(geometry_type: str, value: object, *, allow_open_rings:
                 if not closed and not allow_open_rings:
                     raise ValueError("a linear ring must be closed")
 
-
-def depth1(cls: object, attr: object, val: Position) -> None:
-    _validate_shape(val, (_POSITION,))
-
-def depth2(cls: object, attr: object, val: LineCoordinates) -> None:
-    _validate_shape(val, (_ARRAY, _POSITION))
-
-def depth3(cls: object, attr: object, val: PolygonCoordinates) -> None:
-    _validate_shape(val, (_ARRAY, _ARRAY, _POSITION))
-
-def depth4(cls: object, attr: object, val: MultiPolygonCoordinates) -> None:
-    _validate_shape(val, (_ARRAY, _ARRAY, _ARRAY, _POSITION))
 
 # GeometryCollection
 

@@ -14,7 +14,7 @@ from .bbox import _uncut_geojson_bbox, geojson_bbox
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
-from .polygon_clipping import _crosses_seam, _longitude_winding, _output_number_converter, _signed_area_twice
+from .polygon_clipping import crosses_seam, _longitude_winding, _output_number_converter, _signed_area_twice
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
                     Geometry, GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon, _planar_polygon_rings)
@@ -316,7 +316,7 @@ def _short_rounded_edges(ring: LineCoordinates, digits: int) -> LineCoordinates:
     """Keep a rounded edge from switching hemispheres on the next read."""
     result: list[Position] | None = None
     for i, (a, b) in enumerate(zip(ring, ring[1:])):
-        if -180 <= a[0] <= 180 and -180 <= b[0] <= 180 and _crosses_seam(a[0], b[0]):
+        if -180 <= a[0] <= 180 and -180 <= b[0] <= 180 and crosses_seam(a[0], b[0]):
             if result is None:
                 result = list(ring[:i + 1])
             start = tuple(Fraction(str(v)) for v in a)

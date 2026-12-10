@@ -14,7 +14,7 @@ from picogeojson.transformations import merge, burst
 import picogeojson.bbox as bbox
 from picogeojson.serializer import fixed_precision
 from picogeojson.geojson import GeoJSON
-from picogeojson.polygon_clipping import _is_world_frame
+from picogeojson.polygon_clipping import frame_latitudes
 
 from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatibilityTests,
                         InvalidCoordTests, ValidatorTests)
@@ -916,16 +916,6 @@ class AntimerdianTests(unittest.TestCase):
         self.assertEqual(canonical_parts(result.coordinates), canonical_parts(expected))
         self.assertEqual(pico.antimeridian.antimeridian_cut(result), result)
 
-    def test_contains(self):
-        self.assertFalse(pico.antimeridian.contains(
-            [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0)],
-            [(2, 0), (2, 1), (3, 1), (3, 0), (2, 0)]))
-
-        self.assertTrue(pico.antimeridian.contains(
-            [(0, 0), (0, 2), (2, 2), (2, 0), (0, 0)],
-            [(1, 1), (1, 3), (3, 3), (3, 1), (1, 1)]))
-        return
-
     def test_linestring_split(self):
         coords = [(172, 34), (178, 36), (-179, 37), (-177, 39)]
         # The dateline is two thirds of the way from (178, 36) to (-179, 37).
@@ -1325,7 +1315,7 @@ class AntimerdianTests(unittest.TestCase):
         for ring in ([a, b, c, d, a, b, c, d, a], [a, b, c, b, c, d, a],
                      [a, b, c, (-160, 80), d, a], [a, b, d, c, a]):
             with self.subTest(ring=ring):
-                self.assertFalse(_is_world_frame(ring))
+                self.assertIsNone(frame_latitudes(ring))
 
     def test_isolated_contact_at_the_antimeridian(self):
         shell = [(180, -90, 7), (-180, -90, 7), (-60, 0, 10), (60, 0, 16)]
@@ -1457,6 +1447,28 @@ class AntimerdianTests(unittest.TestCase):
         self.assertLess(intervals[0][1], intervals[1][0])
         wire = pico.tostring(source, write_bbox=False)
         self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
+    def test_line_crossing_near_180_degree_threshold(self):
+        a = 179.99999999999997
+        for b, crosses in ((a - 180, False), (-2e-14, False), (-3e-14, True),
+                           (Decimal("-3e-14"), True)):
+            line = [(a, 0), (b, 0)]
+            for reverse in (False, True):
+                with self.subTest(b=b, reverse=reverse):
+                    points = line[::-1] if reverse else line
+                    data = pico.todict(pico.LineString(points), write_bbox=False)
+                    if crosses:
+                        seam = -180 if reverse else 180
+                        self.assertEqual(data, {"type": "MultiLineString", "coordinates": [
+                            [points[0], (seam, 0)], [(-seam, 0), points[1]]]})
+                    else:
+                        self.assertEqual(data, {"type": "LineString", "coordinates": points})
+
+    def test_line_crossing_interpolates_mixed_decimal_and_float_positions(self):
+        line = [(Decimal("175"), 2.0, 20), (-165.0, Decimal("10"), 60)]
+        data = pico.todict(pico.LineString(line), write_bbox=False)
+        self.assertEqual(data["coordinates"], [
+            [line[0], (180, 4, 30)], [(-180, 4, 30), line[1]]])
 
     def test_polygon_crossing_near_180_degree_threshold(self):
         a, b = 179.99999999999997, -3e-14
