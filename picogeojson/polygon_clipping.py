@@ -5,13 +5,15 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from functools import cache
-from itertools import chain, islice, pairwise
+from itertools import islice, pairwise
 from math import ceil, floor
 from numbers import Rational
 from operator import itemgetter
 from typing import TypeAlias
 
 from ._typing import LineCoordinates, PolygonCoordinates, Position
+from .clipping_precision import certify_conversion, node_seam_contacts, seam_latitudes
+from .clipping_topology import VertexIndex, node_contacts
 
 
 _Position: TypeAlias = tuple[Fraction, ...]
@@ -27,75 +29,108 @@ _JSON_INT_MAX = (1 << 64) - 1
 
 def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     """ Cut normalised longitude/latitude rings at the antimeridian. """
-    shell_ring = coordinates[0]
-    world_frame = ((shell_ring[0][1] in (-90, 90) or shell_ring[0][0] in (-180, 180))
-                   and _is_world_frame(shell_ring))
-    if world_frame:
-        refined = _subdivide_frame(shell_ring)
-        if refined is not shell_ring:
+    source, exact, unstable = prepare_polygon(coordinates)
+    if exact is None:
+        return [source]
+    result = _wrap_polygons(exact, 0, _output_number_converter(source),
+                            pinned=_seam_pins(source, exact))
+    if unstable or _has_high_precision_xy(source):
+        return _check_encoded_boundaries(exact, result, unstable)
+    return result
+
+
+def prepare_polygon(coordinates: PolygonCoordinates) -> tuple[PolygonCoordinates, list[_Polygon] | None, bool]:
+    """Return the source, any exact cut parts, and whether encoding destabilises a half turn."""
+    frame = frame_latitudes(coordinates[0])
+    if frame is not None:
+        refined = _subdivide_frame(coordinates[0])
+        if refined is not coordinates[0]:
             coordinates = [refined, *coordinates[1:]]
-    if (not any(_crosses_seam(a[0], b[0]) for ring in coordinates if _spans_hemispheres(ring)
-                for a, b in pairwise(ring))
+    crosses, unstable = False, False
+    for ring in coordinates:
+        if _spans_hemispheres(ring):
+            for a, b in pairwise(ring):
+                x, u = a[0], b[0]
+                if _crosses_seam(x, u):
+                    crosses = True
+                elif ((type(x) not in (int, float) or type(u) not in (int, float))
+                      and -180 <= x <= 180 and -180 <= u <= 180 and _crosses_seam(float(x), float(u))):
+                    unstable = True
+    if ((not crosses and not unstable
+         and not any(frame_latitudes(hole) is not None or
+                     (frame is not None and any(p[0] in (-180, 180) or p[1] in frame for p in hole))
+                     for hole in coordinates[1:]))
             or any(not -180 <= p[0] <= 180 for ring in coordinates for p in ring)):
-        return [coordinates]
+        return coordinates, None, False
 
     shell, pole = _unwrap(coordinates[0], exterior=True)
-    if pole or world_frame:
-        return _clip_full_longitude(shell, pole, coordinates)
-
-    west = min(p[0] for p in shell)
-    east = max(p[0] for p in shell)
-    if east - west >= 360:
-        raise ValueError("cannot cut a polygon spanning a full turn of longitude")
-
-    rings = [shell]
+    rings = [(shell, True)] if frame is None else []
+    # A full-width frame begins filled between its two parallels. A winding
+    # shell begins filled at its selected pole. Contractible shells contribute
+    # their closed boundary directly, regardless of their lifted width.
+    parallels = ({Fraction(frame[0]): -1, Fraction(frame[1]): 1} if frame is not None
+                 else {Fraction(pole * 90): pole} if pole else {})
     for hole_coordinates in coordinates[1:]:
+        hole_frame = frame_latitudes(hole_coordinates)
+        if hole_frame is not None:
+            hole_coordinates = _subdivide_frame(hole_coordinates)
         hole, hole_pole = _unwrap(hole_coordinates, exterior=False)
+        if frame is not None and any(not frame[0] <= p[1] <= frame[1] for p in hole):
+            raise ValueError("polygon hole lies outside its full-width frame")
         if hole_pole:
-            raise ValueError("a pole-winding hole requires a shell enclosing that pole")
-        first = ceil((west - min(p[0] for p in hole)) / 360)
-        last = floor((east - max(p[0] for p in hole)) / 360)
-        if first != last:
-            raise ValueError("cannot align a polygon hole with its unwrapped shell")
-        hole = [_shift(p, first * 360) for p in hole]
-        if not _contains_ring(shell, hole):
-            raise ValueError("polygon hole lies outside its unwrapped shell")
-        rings.append(hole)
+            latitude = Fraction(hole_pole * 90)
+            if parallels.get(latitude) != hole_pole:
+                raise ValueError("a pole-winding hole requires a shell enclosing that pole")
+            del parallels[latitude]
+        rings.append((hole, hole_frame is None))
 
-    parts: list[PolygonCoordinates] = []
-    as_number = _output_number_converter(coordinates)
-    for strip in range(floor((west + 180) / 360), ceil((east + 180) / 360)):
-        offset = strip * 360
-        polygons = _clip_strip(_ring_segments(rings), offset - 180, offset + 180)
-        parts.extend(_wrap_polygons(polygons, offset, as_number))
-    if not parts:
+    segments = ((owner, a, b) for owner, (ring, periodic) in enumerate(rings)
+                for a, b in (_periodic_segments(ring) if periodic else pairwise(ring)))
+    polygons = _clip_strip(segments, -180, 180, parallels=parallels,
+                           frame=shell if frame is not None else None,
+                           multiple_rings=len(coordinates) > 1)
+    if not polygons:
         raise ValueError("antimeridian cutting produced no polygon area")
-    return parts
+    return coordinates, polygons, unstable
 
 
-def _is_world_frame(ring: LineCoordinates) -> bool:
-    """Recognise a single traversal of the perimeter in literal coordinates."""
+def frame_latitudes(ring: LineCoordinates) -> tuple[float, float] | None:
+    """Recognise one literal traversal of a rectangle spanning both seam sides."""
+    first = ring[0]
+    if ((first[0] not in (-180, 180) and first[1] != ring[1][1])
+            or first[0] != ring[-1][0] or first[1] != ring[-1][1]):
+        return None
+    horizontal: dict[bool, float] = {}
     counterclockwise = None
     circuits = 0
     for a, b in pairwise(ring):
         x, y = a[0], a[1]
         u, v = b[0], b[1]
         if not (-180 <= u <= 180 and -90 <= v <= 90):
-            return False
+            return None
         if x == u and y == v:
             continue
-        if y == v and y in (-90, 90):
-            forward = (u > x) == (y == -90)
-            if y == -90 and min(x, u) <= 0 < max(x, u):
+        if y == v:
+            eastward = u > x
+            if horizontal.setdefault(eastward, y) != y:
+                return None
+            if x <= 0 < u:
                 circuits += 1
         elif x == u and x in (-180, 180):
             forward = (v > y) == (x == 180)
+            if counterclockwise is not None and counterclockwise != forward:
+                return None
+            counterclockwise = forward
         else:
-            return False
-        if counterclockwise is not None and counterclockwise != forward:
-            return False
-        counterclockwise = forward
-    return circuits == 1
+            return None
+    if (circuits != 1 or len(horizontal) != 2 or horizontal[True] == horizontal[False]
+            or counterclockwise != (horizontal[True] < horizontal[False])):
+        return None
+    return min(horizontal.values()), max(horizontal.values())
+
+
+def _is_world_frame(ring: LineCoordinates) -> bool:
+    return frame_latitudes(ring) == (-90, 90)
 
 
 def _subdivide_frame(ring: LineCoordinates) -> LineCoordinates:
@@ -107,9 +142,52 @@ def _subdivide_frame(ring: LineCoordinates) -> LineCoordinates:
             west, east = sorted((start[0], end[0]))
             for longitude in ((-60, 60) if start[0] < end[0] else (60, -60)):
                 if west < longitude < east:
-                    refined.append(tuple(map(as_number, _at_longitude(start, end, longitude))))
+                    point = _at_longitude(start, end, longitude)
+                    refined.append(tuple(v if v == w else as_number(n)
+                                         for v, w, n in zip(a, b, point)))
         refined.append(b)
     return refined if len(refined) != len(ring) else ring
+
+
+def _has_high_precision_xy(polygon: PolygonCoordinates) -> bool:
+    return any(type(p[0]) not in (int, float) or type(p[1]) not in (int, float)
+               for ring in polygon for p in ring)
+
+
+def _check_encoded_boundaries(exact: list[_Polygon], output: list[PolygonCoordinates],
+                              unstable: bool) -> list[PolygonCoordinates]:
+    """Verify high-precision vertices survive encoding and stabilise literal half turns."""
+    native: list[_Polygon] = [[[(Fraction(float(p[0])), Fraction(float(p[1])),
+                                 *map(Fraction, islice(p, 2, None)))
+                                for p in ring] for ring in polygon] for polygon in output]
+    certify_conversion(exact, native)
+    if not unstable:
+        return output
+
+    # Any unstable literal half turn crosses Greenwich. Subdivide every edge
+    # there so the latitude solver sees all neighbouring crossings and contacts.
+    authored = {p[1] for polygon in native for ring in polygon for p in ring if p[0] == 0}
+    for polygon in native:
+        for i, ring in enumerate(polygon):
+            refined = [ring[0]]
+            for a, b in pairwise(ring):
+                if min(a[0], b[0]) < 0 < max(a[0], b[0]):
+                    refined.append(_at_longitude(a, b, 0))
+                refined.append(b)
+            polygon[i] = refined
+    vertices = VertexIndex((p[0], p[1]) for poly in native for ring in poly for p in ring if p[0] != 0)
+    for polygon in native:
+        polygon[:] = [node_seam_contacts(ring, vertices, (0,)) for ring in polygon]
+    latitudes = seam_latitudes(native, 0, vertices, meridians=(0,), pinned=authored)
+    result: list[PolygonCoordinates] = []
+    for polygon, source in zip(native, output):
+        if latitudes:
+            for ring in polygon:
+                for i, p in enumerate(ring):
+                    if p[0] == 0 and p[1] in latitudes:
+                        ring[i] = (p[0], Fraction(latitudes[p[1]]), *p[2:])
+        result.extend(_wrap_polygons([polygon], 0, _output_number_converter(source), {}))
+    return result
 
 
 def _crosses_seam(a: float, b: float) -> bool:
@@ -132,50 +210,49 @@ def _spans_hemispheres(ring: LineCoordinates) -> bool:
 
 
 def _longitude_winding(ring: LineCoordinates) -> int:
-    """Count directed turns under the shorter longitude path convention."""
+    return longitude_coverage(ring)[0]
+
+
+def longitude_coverage(ring: LineCoordinates) -> tuple[int, bool]:
+    """Return signed longitude winding and whether the lift spans at least 360°."""
     if not _spans_hemispheres(ring):
-        return 0
+        return 0, False
+    if frame_latitudes(ring) is not None:
+        return 0, True
 
     turns = 0
+    # Compare (turn, longitude) pairs directly. The order agrees with lifted
+    # longitude, including equivalent 180/-180 strip endpoints.
+    west = east = (0, ring[0][0])
     for a, b in pairwise(ring):
-        try:
-            delta: float | Fraction = b[0] - a[0]
-        except (TypeError, ArithmeticError):
-            delta = Fraction(b[0]) - Fraction(a[0])
-        if delta == 180 or delta == -180 or isinstance(delta, Decimal):
-            delta = Fraction(b[0]) - Fraction(a[0])
-            if abs(delta) == 180:
-                return 0
-        if delta < -180:
-            turns += 1
-        elif delta > 180:
-            turns -= 1
-    if turns and not _supports_pole_winding(ring):
-        return 0
-    return turns
-
-
-def _supports_pole_winding(ring: LineCoordinates) -> bool:
-    """Allow one isolated pole contact, counting vertices cyclically."""
-    touched = False
-    for a, b in pairwise(ring):
-        x, y = b[0], b[1]
-        if not (-180 <= x <= 180 and -90 <= y <= 90):
-            return False
-        if y in (-90, 90):
-            if a[1] == y and (a[0] == x or (a[0] in (-180, 180) and x in (-180, 180))):
-                continue
-            if touched:
-                return False
-            touched = True
-    return True
+        if _crosses_seam(a[0], b[0]):
+            turns += 1 if b[0] < a[0] else -1
+        current = (turns, b[0])
+        if current < west:
+            west = current
+        if current > east:
+            east = current
+    strips = east[0] - west[0]
+    full = (strips > 1 or (strips == 1 and east[1] >= west[1])
+            or (strips == 0 and west[1] == -180 and east[1] == 180))
+    if (turns or full) and any(not (-180 <= p[0] <= 180 and -90 <= p[1] <= 90) for p in ring):
+        return 0, False
+    return turns, full
 
 
 def _shift(point: _Position, longitude_offset: int) -> _Position:
     return (point[0] + longitude_offset, *point[1:])
 
 
-def _unwrap(coordinates: LineCoordinates, exterior: bool, *, allow_half_turn: bool = False) -> tuple[_Ring, int]:
+def _join_position(a: _Position, b: _Position) -> _Position:
+    """Keep all supplied ordinates at one horizontal position."""
+    longer, shorter = (a, b) if len(a) >= len(b) else (b, a)
+    if longer[:len(shorter)] != shorter:
+        raise ValueError("conflicting polygon ordinates at a shared vertex")
+    return longer
+
+
+def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
     # Exact predicates keep coincident crossings and very short edges distinct
     # while building the topology. Convert back to JSON numbers at the end.
     points = (tuple(map(Fraction, position)) for position in coordinates)
@@ -185,8 +262,8 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool, *, allow_half_turn: bo
     offset = 0
     for point in points:
         delta = point[0] - previous[0]
-        if abs(delta) == 180 and not allow_half_turn:
-            raise ValueError("cannot cut a polygon with an ambiguous 180-degree edge")
+        # At an exact half turn retain the signed literal delta. Reversing a
+        # ring consequently reverses this edge on the same meridians.
         if delta > 180:
             offset -= 360
         elif delta < -180:
@@ -194,15 +271,20 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool, *, allow_half_turn: bo
         position = _shift(point, offset)
         if position != ring[-1]:
             if position[:2] == ring[-1][:2]:
-                raise ValueError("conflicting polygon ordinates at a shared vertex")
-            ring.append(position)
+                ring[-1] = _join_position(ring[-1], position)
+            else:
+                ring.append(position)
         previous = point
 
+    last = _shift(ring[-1], -offset)
+    if ring[0] != last and ring[0][:2] == last[:2]:
+        ring[0] = _join_position(ring[0], last)
+        ring[-1] = _shift(ring[0], offset)
     if offset:
         if abs(offset) != 360:
             raise ValueError("cannot cut a polygon ring that winds more than once around a pole")
-        if not _supports_pole_winding(coordinates):
-            raise ValueError("a winding ring requires geographic coordinates and at most one isolated pole contact")
+        if any(not -90 <= point[1] <= 90 for point in ring):
+            raise ValueError("a winding ring requires geographic latitude coordinates")
         if len(ring) < 4:
             raise ValueError("cannot cut a polygon with a degenerate ring")
         # The exterior has filled area on its left. A hole encloses the
@@ -214,44 +296,10 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool, *, allow_half_turn: bo
     return (ring if (area > 0) == exterior else ring[::-1]), 0
 
 
-def _clip_full_longitude(shell: _Ring, pole: int, coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
-    """Cut a polar cap or a literal world frame and its holes in the same strip."""
-    rings = [shell] if pole else []
-    literal_holes = []
-    filled_poles = [pole] if pole else [-1, 1]
-    for hole_coordinates in coordinates[1:]:
-        # A literal hole may contain a 180-degree edge even when another
-        # hole in the frame needs cutting. Its coordinates already fit the strip.
-        literal = not pole and not any(_crosses_seam(a[0], b[0]) for a, b in pairwise(hole_coordinates))
-        hole, hole_pole = _unwrap(hole_coordinates, exterior=False, allow_half_turn=literal)
-        if not pole and any(not -90 <= point[1] <= 90 for point in hole):
-            raise ValueError("polygon hole lies outside its world frame")
-        if hole_pole:
-            if hole_pole not in filled_poles:
-                raise ValueError("a pole-winding hole requires a shell enclosing that pole")
-            filled_poles.remove(hole_pole)
-        if literal:
-            literal_holes.append(hole)
-        else:
-            rings.append(hole)
-
-    segments = chain(_periodic_segments(rings), _ring_segments(literal_holes))
-    polygons = _clip_strip(segments, -180, 180, poles=filled_poles,
-                           frame=None if pole else shell)
-    if not polygons:
-        raise ValueError("antimeridian cutting produced no polygon area")
-    return _wrap_polygons(polygons, 0, _output_number_converter(coordinates))
-
-
-def _ring_segments(rings: Iterable[_Ring]) -> Iterator[_Segment]:
-    for ring in rings:
-        yield from pairwise(ring)
-
-
-def _periodic_segments(rings: Sequence[_Ring]) -> Iterator[_Segment]:
+def _periodic_segments(ring: _Ring) -> Iterator[_Segment]:
     # Project each edge into the canonical strip. A short edge meets at most
     # two copies of the strip, even when its ring backtracks across the seam.
-    for a, b in _ring_segments(rings):
+    for a, b in pairwise(ring):
         west, east = sorted((a[0], b[0]))
         first = ceil((west - 180) / 360)
         last = floor((east + 180) / 360)
@@ -291,22 +339,33 @@ def _at_longitude(a: _Position, b: _Position, longitude: int) -> _Position:
                                    for start, end in zip(a[1:], b[1:])))
 
 
-def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
-                poles: Sequence[int] = (), frame: _Ring | None = None) -> list[_Polygon]:
+def _position_at_node(a: _Position, b: _Position, xy: _XY) -> _Position:
+    axis = 0 if a[0] != b[0] else 1
+    fraction = (xy[axis] - a[axis]) / (b[axis] - a[axis])
+    return (*xy, *(start + (end - start) * fraction for start, end in zip(a[2:], b[2:])))
+
+
+def _clip_strip(segments: Iterable[tuple[int, _Position, _Position]], west: int, east: int, *,
+                parallels: dict[Fraction, int], frame: _Ring | None,
+                multiple_rings: bool) -> list[_Polygon]:
     upward_seams: dict[int | Fraction, bool] = {west: False, east: True}
     positions: dict[_XY, _Position] = {}
     edges: list[_Edge] = []
     balance: Counter[_XY] = Counter()
-    pole_sides = {Fraction(90 * pole): pole for pole in poles}
-    pole_events: Counter[_XY] = Counter()
+    sides = {Fraction(-90): -1, Fraction(90): 1, **parallels}
+    events: Counter[_XY] = Counter()
+    source_rings: dict[_Edge, int] = {}
+    elevated_edges: dict[_Edge, _Segment] = {}
+    elevated_sides: list[tuple[_Position, _Position, bool]] = []
 
     def remember(point: _Position) -> _XY:
         xy = (point[0], point[1])
-        if positions.setdefault(xy, point) != point:
-            raise ValueError("conflicting polygon ordinates at a shared vertex")
+        previous = positions.setdefault(xy, point)
+        if previous != point:
+            positions[xy] = _join_position(previous, point)
         return xy
 
-    for a, b in segments:
+    for owner, a, b in segments:
         if max(a[0], b[0]) < west or min(a[0], b[0]) > east:
             continue
         if a[0] == b[0] and a[0] in upward_seams:
@@ -315,6 +374,8 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
             if (b[1] > a[1]) == upward_seams[a[0]]:
                 remember(a)
                 remember(b)
+                if len(a) > 2 and len(b) > 2:
+                    elevated_sides.append((a, b, False))
             continue
         clipped_start = (a if west <= a[0] <= east
                          else _at_longitude(a, b, west if a[0] < west else east))
@@ -323,42 +384,55 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
         if clipped_start[:2] == clipped_end[:2]:
             continue
         start, end = remember(clipped_start), remember(clipped_end)
-        if pole_sides and start[1] == end[1] and start[1] in pole_sides:
+        if start[1] == end[1] and start[1] in sides:
             left, right = sorted((start, end))
-            pole = pole_sides[start[1]]
-            direction = pole if start == right else -pole
-            pole_events[left] += direction
-            pole_events[right] -= direction
+            side = sides[start[1]]
+            direction = side if start == right else -side
+            events[left] += direction
+            events[right] -= direction
+            if len(clipped_start) > 2 and len(clipped_end) > 2:
+                elevated_sides.append((clipped_start, clipped_end, False))
         else:
             edges.append((start, end))
             balance[start] -= 1
             balance[end] += 1
+            if multiple_rings:
+                source_rings[start, end] = owner
+                if len(clipped_start) > 2 and len(clipped_end) > 2:
+                    elevated_edges[start, end] = (clipped_start, clipped_end)
 
     if frame is not None:
         # The frame is already cut. Keep its vertices on surviving intervals.
         # A hole endpoint supplies the ordinates where a notch meets the frame.
         for point in frame:
-            positions.setdefault((point[0], point[1]), point)
+            xy = (point[0], point[1])
+            existing = positions.setdefault(xy, point)
+            if len(existing) < len(point) and point[:len(existing)] == existing:
+                positions[xy] = point
+        elevated_sides.extend((a, b, True) for a, b in pairwise(frame)
+                              if len(a) > 2 and len(b) > 2 and a[:2] != b[:2])
 
-    for pole_latitude, pole in pole_sides.items():
-        # Join the two vertical seams along the pole. Subdivide this edge
-        # so it survives another cut, and subtract any coincident hole edges.
-        if frame is None:
-            for lon in (west, -60, 60, east):
-                corner = (Fraction(lon), pole_latitude)
-                positions.setdefault(corner, corner)
-        pole_events[(Fraction(west), pole_latitude)] += 1
-        pole_events[(Fraction(east), pole_latitude)] -= 1
+    for latitude, side in sides.items():
+        # The baseline for a cap or literal parallel is one. Source edges
+        # touching it may subtract it along part of its length. At the other
+        # pole the baseline is zero and source edges may add filled intervals.
+        if latitude in parallels:
+            if frame is None:
+                for lon in (west, -60, 60, east):
+                    corner = (Fraction(lon), latitude)
+                    positions.setdefault(corner, corner)
+            events[(Fraction(west), latitude)] += 1
+            events[(Fraction(east), latitude)] -= 1
         flow = 0
-        for left, right in pairwise(sorted(xy for xy in positions if xy[1] == pole_latitude)):
-            flow += pole_events[left]
+        for left, right in pairwise(sorted(xy for xy in positions if xy[1] == latitude)):
+            flow += events[left]
             if flow == 1:
-                start, end = (right, left) if pole > 0 else (left, right)
+                start, end = (right, left) if side > 0 else (left, right)
                 edges.append((start, end))
                 balance[start] -= 1
                 balance[end] += 1
             elif flow != 0:
-                raise ValueError("ambiguous polygon boundary along the pole")
+                raise ValueError("ambiguous polygon boundary along a limiting parallel")
 
     for seam, upward in upward_seams.items():
         vertices = sorted((xy for xy in positions if xy[0] == seam), reverse=not upward)
@@ -376,6 +450,27 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
 
     shells: list[list[list[_XY]]] = []
     holes: list[list[_XY]] = []
+    if elevated_sides:
+        # Boundary sweeps have already split the seam and limiting parallels.
+        # Recover source heights only at vertices of intervals that survived.
+        index = VertexIndex(a for a, _ in edges)
+        for a, b, is_frame in elevated_sides:
+            xmin, xmax = sorted((a[0], b[0]))
+            ymin, ymax = sorted((a[1], b[1]))
+            for xy in index.query(xmin, ymin, xmax, ymax):
+                if xy == a[:2] or xy == b[:2]:
+                    continue
+                node = _position_at_node(a, b, xy)
+                if not is_frame or node[:len(positions[xy])] == positions[xy]:
+                    remember(node)
+
+    def interpolate_contact(edge: _Edge, xy: _XY) -> None:
+        if edge in elevated_edges:
+            a, b = elevated_edges[edge]
+            remember(_position_at_node(a, b, xy))
+
+    if multiple_rings:
+        edges = node_contacts(edges, source_rings, interpolate_contact if elevated_edges else None)
     for boundary in _trace_rings(edges):
         area = _signed_area_twice(boundary)
         if area > 0:
@@ -384,11 +479,27 @@ def _clip_strip(segments: Iterable[_Segment], west: int, east: int, *,
             holes.append(boundary)
         else:
             raise ValueError("antimeridian cutting produced a degenerate ring")
-    for hole in holes:
-        owners = [polygon for polygon in shells if _contains_ring(polygon[0], hole)]
-        if len(owners) != 1:
-            raise ValueError("cannot assign a clipped polygon hole to a shell")
-        owners[0].append(hole)
+    if holes:
+        # Only shells reaching a hole's latitude can contain it. The ordering
+        # start, query, end includes point contacts on a limiting latitude.
+        opening, query, closing = range(3)
+        latitude_events = [(min(p[1] for p in shell), opening, i) for i, (shell,) in enumerate(shells)]
+        latitude_events.extend((hole[0][1], query, i) for i, hole in enumerate(holes))
+        latitude_events.extend((max(p[1] for p in shell), closing, i) for i, (shell,) in enumerate(shells))
+        active: set[int] = set()
+        owner = [0] * len(holes)
+        for _, event, i in sorted(latitude_events):
+            if event == opening:
+                active.add(i)
+            elif event == closing:
+                active.remove(i)
+            else:
+                owners = [j for j in active if _contains_ring(shells[j][0], holes[i])]
+                if len(owners) != 1:
+                    raise ValueError("cannot assign a clipped polygon hole to a shell")
+                owner[i] = owners[0]
+        for i, hole in zip(owner, holes):
+            shells[i].append(hole)
     return [[[positions[xy] for xy in ring] for ring in polygon] for polygon in shells]
 
 
@@ -471,13 +582,29 @@ def _output_number_converter(source: PolygonCoordinates) -> Callable[[Fraction],
     return as_number
 
 
+def _seam_pins(source: PolygonCoordinates, exact: Sequence[_Polygon] | None) -> Iterator[Fraction]:
+    """Find authored seam latitudes retained by this member after cutting."""
+    authored = {Fraction(p[1]) for ring in source for p in ring if p[0] in (-180, 180)}
+    if exact is None:
+        yield from authored
+    elif authored:
+        yield from (p[1] for polygon in exact for ring in polygon for p in ring
+                    if p[0] in (-180, 180) and p[1] in authored)
+
+
 def _wrap_polygons(polygons: Sequence[_Polygon], offset: int,
-                   as_number: Callable[[Fraction], float]) -> list[PolygonCoordinates]:
+                   as_number: Callable[[Fraction], float],
+                   seam_overrides: dict[Fraction, float] | None = None, *,
+                   pinned: Iterable[Fraction] | None = None) -> list[PolygonCoordinates]:
     exact_vertices: dict[tuple[float, ...], _Position] = {}
+    latitudes = seam_latitudes(polygons, offset, pinned=pinned) if seam_overrides is None else seam_overrides
 
     def wrap(point: _Position) -> tuple[float, ...]:
         result = tuple(map(as_number, _shift(point, -offset)))
         x, y = result[:2]
+        if latitudes and point[0] in (offset - 180, offset + 180) and point[1] in latitudes:
+            y = latitudes[point[1]]
+            result = (x, y, *result[2:])
         if (x in (-180, 180) and point[0] != x + offset) or (y in (-90, 90) and point[1] != y):
             raise ValueError("polygon vertex rounds onto the seam or a pole at floating-point precision")
         if exact_vertices.setdefault(result[:2], point[:2]) != point[:2]:
@@ -485,3 +612,48 @@ def _wrap_polygons(polygons: Sequence[_Polygon], offset: int,
         return result
 
     return [[[wrap(point) for point in ring] for ring in polygon] for polygon in polygons]
+
+
+def clip_polygons(coordinates: Sequence[PolygonCoordinates]) -> list[PolygonCoordinates]:
+    """Cut each member and round shared seam latitudes consistently across members."""
+    if len(coordinates) == 1:
+        return clip_polygon(coordinates[0])
+    prepared = [prepare_polygon(member) for member in coordinates]
+    cut_parts = [part for _, parts, _ in prepared if parts is not None for part in parts]
+    if not cut_parts:
+        return [source for source, _, _ in prepared]
+
+    # A wholly uncut neighbour can still pin a seam latitude or touch an edge
+    # of a cut member. Only build its exact coordinates if an event must move.
+    unstable = any(half_turn for _, _, half_turn in prepared)
+    check = unstable or any(_has_high_precision_xy(source) for source, _, _ in prepared)
+    moving = any(abs(p[0]) == 180 and p[1] != float(p[1])
+                 for part in cut_parts for ring in part for p in ring)
+    fixed = {i: [[tuple(map(Fraction, p)) for p in ring] for ring in source]
+             for i, (source, parts, _) in enumerate(prepared) if parts is None and (moving or check)}
+    affected = set()
+    if moving:
+        all_parts = [*cut_parts, *fixed.values()]
+        vertices = VertexIndex((p[0], p[1]) for part in all_parts for ring in part
+                               for p in ring if abs(p[0]) != 180)
+        affected = {i for i, part in fixed.items() if any(abs(p[0]) == 180 and p[1] != float(p[1])
+                                                           for ring in part for p in ring)}
+        for part in (*cut_parts, *(fixed[i] for i in affected)):
+            part[:] = [node_seam_contacts(ring, vertices) for ring in part]
+        pins = (y for source, parts, _ in prepared for y in _seam_pins(source, parts))
+        overrides = seam_latitudes(all_parts, 0, vertices, pinned=pins)
+    else:
+        overrides = {}
+    result = []
+    for i, (source, parts, _) in enumerate(prepared):
+        if i in affected:
+            parts = [fixed[i]]
+        if parts is None:
+            result.append(source)
+        else:
+            result.extend(_wrap_polygons(parts, 0, _output_number_converter(source), overrides))
+    if check:
+        exact = [part for i, (_, parts, _) in enumerate(prepared)
+                 for part in ([fixed[i]] if parts is None else parts)]
+        return _check_encoded_boundaries(exact, result, unstable)
+    return result

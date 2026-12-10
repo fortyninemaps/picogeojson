@@ -5,7 +5,8 @@ from typing import Any, cast
 from ._typing import (CRS, Coordinates, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Position)
 from .crs import _supports_antimeridian_cutting
-from .polygon_clipping import _crosses_seam, _is_world_frame, _longitude_winding
+from .polygon_clipping import (_crosses_seam, _longitude_winding, frame_latitudes,
+                               longitude_coverage, prepare_polygon)
 from .types import Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection
 
 def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
@@ -18,37 +19,64 @@ def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
     elif geometry_type in ("Polygon", "MultiLineString"):
         positions = chain.from_iterable(cast(PolygonCoordinates, coordinates))
     elif geometry_type == "MultiPolygon":
-        positions = chain.from_iterable(chain.from_iterable(cast(MultiPolygonCoordinates, coordinates)))
+        polygons = cast(MultiPolygonCoordinates, coordinates)
+        if polar:
+            return _combine_bboxes(_coordinate_bbox("Polygon", part, polar=True) for part in polygons)
+        positions = chain.from_iterable(chain.from_iterable(polygons))
     else:
         raise TypeError("type '{}' is not a geometry with a bbox".format(geometry_type))
     box = coordstring_bbox(positions)
-    if polar and box is not None and geometry_type in ("Polygon", "MultiPolygon"):
-        ndim = len(box) // 2
-        if _crosses_seam(box[0], box[ndim]):
-            polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"
-                        else (cast(PolygonCoordinates, coordinates),))
-            for polygon in polygons:
-                pole = _longitude_winding(polygon[0])
-                if pole in (-1, 1):
-                    box[0], box[ndim] = min(box[0], -180), max(box[ndim], 180)
-                    if not any(_longitude_winding(hole) == -pole for hole in polygon[1:]):
-                        if pole > 0:
-                            box[ndim + 1] = max(box[ndim + 1], 90)
-                        else:
-                            box[1] = min(box[1], -90)
-                elif len(polygon) > 1 and _is_world_frame(polygon[0]):
-                    if geometry_type == "MultiPolygon":
-                        # A hole can lower one member's upper latitude. Combine
-                        # individual boxes so its neighbours keep their extents.
-                        return _combine_bboxes(_coordinate_bbox("Polygon", part, polar=True)
-                                               for part in polygons)
-                    for hole in polygon[1:]:
-                        winding = _longitude_winding(hole)
-                        if winding == -1:  # removes the north cap
-                            box[ndim + 1] = max(point[1] for point in hole)
-                        elif winding == 1:  # removes the south cap
-                            box[1] = min(point[1] for point in hole)
+    if polar and box is not None and geometry_type == "Polygon":
+        return _geographic_polygon_bbox(cast(PolygonCoordinates, coordinates), box)
     return box
+
+
+def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> list[float]:
+    ndim = len(box) // 2
+    if not _crosses_seam(box[0], box[ndim]):
+        return box
+    pole, covers_all = longitude_coverage(polygon[0])
+    if not covers_all:
+        return box
+    box[0], box[ndim] = min(box[0], -180), max(box[ndim], 180)
+    if pole == 1:
+        box[ndim + 1] = max(box[ndim + 1], 90)
+    elif pole == -1:
+        box[1] = min(box[1], -90)
+    if len(polygon) == 1:
+        return box
+    frame = frame_latitudes(polygon[0])
+    if frame is None and pole not in (-1, 1):
+        return box
+
+    south = frame[0] if frame else (-90 if pole == -1 else None)
+    north = frame[1] if frame else (90 if pole == 1 else None)
+    for hole in polygon[1:]:
+        hole_frame = frame_latitudes(hole)
+        if hole_frame:
+            if hole_frame[1] == north:
+                box[ndim + 1] = hole_frame[0]
+            if hole_frame[0] == south:
+                box[1] = hole_frame[1]
+            continue
+        winding = _longitude_winding(hole)
+        if winding == -1:
+            box[ndim + 1] = max(point[1] for point in hole)
+        elif winding == 1:
+            box[1] = min(point[1] for point in hole)
+        elif any(a[1] in (south, north) and a[1] == b[1] and a[0] != b[0]
+                 for a, b in zip(hole, hole[1:])):
+            # Holes with boundary intervals on a limiting parallel can remove
+            # the entire parallel. Bound the surviving exterior cycles.
+            parts = prepare_polygon(polygon)[1]
+            if parts is not None:
+                latitudes = [p[1] for part in parts for p in part[0]]
+                for axis, value in ((1, min(latitudes)), (ndim + 1, max(latitudes))):
+                    box[axis] = next((p[1] for ring in polygon for p in ring
+                                      if p[1] == value), float(value))
+                break
+    return box
+
 
 def geom_bbox(geom: Geometry) -> list[float] | None:
     return _geom_bbox(geom, None)

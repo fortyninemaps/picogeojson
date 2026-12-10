@@ -1,0 +1,204 @@
+"""Choose binary64 seam latitudes while preserving the clipped boundary graph."""
+
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from fractions import Fraction
+from functools import cache
+from itertools import pairwise
+from math import inf, nextafter
+
+from .clipping_topology import VertexIndex
+
+
+_XY = tuple[Fraction, Fraction]
+_Polygon = Sequence[Sequence[tuple[Fraction, ...]]]
+
+
+def certify_conversion(source: Sequence[_Polygon], target: Sequence[_Polygon]) -> None:
+    """Check the embedding while moving longitude, then latitude, to binary64."""
+    for moving_axis in (0, 1):
+        positions: dict[_XY, Fraction] = {}
+        edges: set[tuple[_XY, _XY]] = set()
+        for old_polygon, new_polygon in zip(source, target):
+            for old_ring, new_ring in zip(old_polygon, new_polygon):
+                ring = []
+                for old, new in zip(old_ring, new_ring):
+                    # Each phase moves only the second coordinate in this chart.
+                    p = (old[1], old[0]) if moving_axis == 0 else (new[0], old[1])
+                    goal = new[moving_axis]
+                    if abs(goal) == (180 if moving_axis == 0 else 90) and goal != p[1]:
+                        raise ValueError("polygon vertex rounds onto the seam or a pole at floating-point precision")
+                    if positions.setdefault(p, goal) != goal:
+                        raise ValueError("a shared vertex separates at floating-point precision")
+                    ring.append(p)
+                edges.update(pairwise(ring))
+
+        moved = {p for p, value in positions.items() if p[1] != value}
+        if not moved:
+            continue
+        all_vertices, changed_vertices = VertexIndex(positions), VertexIndex(moved)
+        # Preserve the order along edges parallel to this coordinate move.
+        for a, b in pairwise(all_vertices.by_x):
+            if a[0] == b[0] and positions[a] >= positions[b]:
+                raise ValueError("distinct polygon vertices collapse at floating-point precision")
+        displacement = max(abs(positions[p] - p[1]) for p in moved)
+        for a, b in edges:
+            if a[0] == b[0]:
+                continue
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            after = positions[b] - positions[a]
+            west, east = sorted((a[0], b[0]))
+            south = min(a[1], b[1], positions[a], positions[b]) - displacement
+            north = max(a[1], b[1], positions[a], positions[b]) + displacement
+            index = all_vertices if a in moved or b in moved else changed_vertices
+            for p in index.query(west, south, east, north):
+                if west < p[0] < east:
+                    # At fixed longitude in this chart, the signed distance
+                    # from vertex to edge varies linearly throughout the move.
+                    old_side = dx*(p[1] - a[1]) - dy*(p[0] - a[0])
+                    new_side = dx*(positions[p] - positions[a]) - after*(p[0] - a[0])
+                    if (old_side > 0) != (new_side > 0) or (old_side < 0) != (new_side < 0):
+                        raise ValueError("cannot preserve polygon topology at floating-point precision")
+
+
+def node_seam_contacts(ring: list[tuple[Fraction, ...]], vertices: VertexIndex,
+                       meridians: tuple[int, ...] = (-180, 180), *,
+                       pinned: set[Fraction] | None = None) -> list[tuple[Fraction, ...]]:
+    """Retain fixed contacts along edges whose seam latitude will move."""
+    refined = [ring[0]]
+    for a, b in pairwise(ring):
+        if a[0] != b[0] and any(p[0] in meridians and
+                                  (float(p[1]) != p[1] or (pinned is not None and p[1] not in pinned))
+                                  for p in (a, b)):
+            for x, y in vertices.on_segment((a[0], a[1]), (b[0], b[1])):
+                t = (x - a[0]) / (b[0] - a[0])
+                refined.append((x, y, *(u + (v - u)*t for u, v in zip(a[2:], b[2:]))))
+        refined.append(b)
+    return refined if len(refined) != len(ring) else ring
+
+
+def _preserves_incidence(vertices: VertexIndex, start: _XY, seam: Fraction,
+                         y: Fraction, target: Fraction) -> bool:
+    # Rotating the segment from (seam,y) to (seam,target) sweeps out a
+    # triangle. A fixed vertex on or inside it would change incidence.
+    ax, ay = start
+    left, right = sorted((ax, seam))
+    low, high = min(ay, y, target), max(ay, y, target)
+    dx, before, after = seam - ax, y - ay, target - ay
+    for x, v in vertices.query(left, low, right, high):
+        if x != ax:
+            # Compare without division even for a west-facing triangle.
+            height = dx * (v - ay)
+            a, b = (x - ax) * before, (x - ax) * after
+            if min(a, b) <= height <= max(a, b):
+                return False
+    return True
+
+
+def seam_latitudes(polygons: Sequence[list[list[tuple[Fraction, ...]]]], offset: int,
+                   vertices: VertexIndex | None = None, *, meridians: tuple[int, ...] | None = None,
+                   pinned: Iterable[Fraction] | None = None) -> dict[Fraction, float]:
+    """Place seam events, retaining authored positions and noding any newly movable shores."""
+    boundaries = (offset - 180, offset + 180) if meridians is None else meridians
+    try:
+        return _seam_assignment(polygons, boundaries, vertices)
+    except ValueError:
+        if pinned is None:
+            raise
+        fixed = {Fraction(-90), Fraction(90), *pinned}
+        # An exactly representable generated intersection can move if its
+        # original latitude leaves too little room for a nearby crossing.
+        if not any(p[0] in boundaries and p[1] not in fixed and p[1] == float(p[1])
+                   for poly in polygons for ring in poly for p in ring):
+            raise
+
+    index = vertices if vertices is not None else VertexIndex(
+        (p[0], p[1]) for poly in polygons for ring in poly for p in ring if p[0] not in boundaries)
+    for polygon in polygons:
+        polygon[:] = [node_seam_contacts(ring, index, boundaries, pinned=fixed) for ring in polygon]
+    return _seam_assignment(polygons, boundaries, index, fixed)
+
+
+def _seam_assignment(polygons: Sequence[_Polygon], boundaries: tuple[int, ...],
+                     vertices: VertexIndex | None, pinned: set[Fraction] | None = None) -> dict[Fraction, float]:
+    neighbors: defaultdict[Fraction, list[tuple[_XY, Fraction]]] = defaultdict(list)
+    for polygon in polygons:
+        for ring in polygon:
+            for a, b in pairwise(ring):
+                if a[0] in boundaries:
+                    incident = neighbors[a[1]]
+                    if b[0] != a[0]:
+                        incident.append(((b[0], b[1]), a[0]))
+                if b[0] in boundaries and b[0] != a[0]:
+                    neighbors[b[1]].append(((a[0], a[1]), b[0]))
+
+    moving = {y for y in neighbors if y != float(y) or (pinned is not None and y not in pinned)}
+    if not moving:
+        return {}
+    index = vertices if vertices is not None else VertexIndex(
+        (p[0], p[1]) for poly in polygons for ring in poly for p in ring if p[0] not in boundaries)
+
+    @cache
+    def safe(y: Fraction, value: float) -> bool:
+        if y == value:
+            return True
+        if y not in moving:
+            return False
+        candidate = Fraction(value)
+        return (-90 < value < 90 and all(_preserves_incidence(index, start, side, y, candidate)
+                                         for start, side in neighbors[y]))
+
+    events = sorted(neighbors)
+    if (all(float(a) < float(b) for a, b in pairwise(events))
+            and all(safe(y, float(y)) for y in moving)):
+        return {}
+
+    # A strictly increasing upper bound, at most one extra ulp per preceding
+    # event. Taking the componentwise minimum of any feasible layout and this
+    # bound preserves strict order and moves each changed point toward its
+    # exact latitude. It therefore preserves feasibility.
+    latest: dict[Fraction, float] = {}
+    previous = -inf
+    for y in events:
+        ceiling = float(y)
+        if ceiling < y:
+            ceiling = nextafter(ceiling, inf)
+        previous = latest[y] = max(ceiling, nextafter(previous, inf))
+
+    # Work southwards to find the largest feasible latitude for each event.
+    # Safe positions are an interval containing the exact latitude: the swept
+    # triangle only grows as a proposed placement moves away from that point.
+    limit = inf
+    for y in reversed(events):
+        limit = min(latest[y], nextafter(limit, -inf))
+        if not safe(y, limit):
+            ceiling = float(y)
+            if ceiling < y:
+                ceiling = nextafter(ceiling, inf)
+            if ceiling > limit:
+                raise ValueError("cannot preserve polygon topology at floating-point precision")
+            if safe(y, ceiling):
+                good, bad = ceiling, limit
+                while nextafter(good, inf) < bad:
+                    middle = (good + bad) / 2
+                    if safe(y, middle):
+                        good = middle
+                    else:
+                        bad = middle
+                limit = good
+            else:
+                limit = nextafter(ceiling, -inf)
+                if not safe(y, limit):
+                    raise ValueError("cannot preserve polygon topology at floating-point precision")
+        latest[y] = limit
+
+    # Prefer the nearest float, reserving enough room for every later event.
+    result = {}
+    previous = -inf
+    for y in events:
+        previous = min(max(float(y), nextafter(previous, inf)), latest[y])
+        if not safe(y, previous):
+            previous = nextafter(previous, inf)
+        if previous != float(y):
+            result[y] = previous
+    return result

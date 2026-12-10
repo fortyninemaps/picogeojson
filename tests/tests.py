@@ -1,5 +1,6 @@
 import json
 import io
+import math
 import os
 import pathlib
 import unittest
@@ -18,6 +19,8 @@ from picogeojson.polygon_clipping import _is_world_frame
 from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatibilityTests,
                         InvalidCoordTests, ValidatorTests)
 from geojson_tests import GeoJSONTests
+from clipping_height_tests import ClippingHeightTests, SeamEventPlacementTests
+from orientation_tests import DecimalHalfTurnTests, NearlyCollinearRingTests, SeamRoundingTests
 
 TESTDATA = "tests/"
 
@@ -671,6 +674,30 @@ class SerializerTests(unittest.TestCase):
         self.assertEqual((44.123, 17.099), tuple(d["coordinates"]))
         return
 
+    def test_rounded_half_turn_keeps_its_side_of_the_globe(self):
+        shell = [(-0.00999, 0), (179.98999, 0), (179.98999, 10), (-0.00999, 10)]
+        wire = pico.tostring(pico.Polygon([shell]), precision=2, write_bbox=False)
+        data = json.loads(wire)
+        self.assertEqual(data["type"], "Polygon")
+        ring, = data["coordinates"]
+        self.assertIn([89.99, 0], ring)
+        self.assertIn([89.99, 10], ring)
+        self.assertEqual(pico.tostring(pico.fromstring(wire).raw, precision=2, write_bbox=False), wire)
+        elevated = pico.Polygon([[(*xy, 1e20) for xy in shell]])
+        wire = pico.tostring(elevated, precision=2)
+        self.assertTrue(all(z == 1e20 for _, _, z in json.loads(wire)["coordinates"][0]))
+
+        thin = [(-0.00999, 0), (179.98999, 0.01), (179.98999, 0.02), (-0.00999, 0.01)]
+        with self.assertRaisesRegex(ValueError, "cannot be subdivided at the requested precision"):
+            pico.tostring(pico.Polygon([thin]), precision=2)
+
+    def test_decimal_half_turn_round_trip(self):
+        west, east = Decimal("-0.01"), Decimal("179.99")
+        for ring in ([(west, 0), (east, 0), (east, 10), (west, 10)],
+                     [(west, 0), (east, 0), (-170, 5), (170, 20), (0, 20)]):
+            wire = pico.tostring(pico.Polygon([ring]), write_bbox=False)
+            self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
     def test_serialize_precision_bbox(self):
         ls = pico.LineString([(-1.1111111, 2.2222222), (3.3333333, -7.7777777)])
         ser = Serializer(precision=3, write_bbox=True)
@@ -730,6 +757,146 @@ class SerializerTests(unittest.TestCase):
             pico.todict(pico.Polygon([shell]), precision=3, antimeridian_cutting=False),
             {"type": "GeometryCollection", "geometries": []},
         )
+
+
+class SpiralStripTests(unittest.TestCase):
+    def setUp(self):
+        # Sample a three-turn spiral on a sphere of radius 6,371 km. At each
+        # interior station, go 500 m either way along the perpendicular great
+        # circle. Join the two shores at each pole to form the tips.
+        half_width = 0.5 / 6371
+        left, right = [(0, -90)], [(0, -90)]
+        for lat in [-89.995, *range(-89, 90), 89.995]:
+            phi = math.radians(lat)
+            lon = 6 * (lat + 90)
+            heading = math.atan2(6 * math.cos(phi), 1)
+            for path, sign in ((left, -1), (right, 1)):
+                bearing = heading + sign * math.pi / 2
+                y = math.asin(math.sin(phi) * math.cos(half_width)
+                              + math.cos(phi) * math.sin(half_width) * math.cos(bearing))
+                dx = math.atan2(math.sin(bearing) * math.sin(half_width) * math.cos(phi),
+                                math.cos(half_width) - math.sin(phi) * math.sin(y))
+                path.append((lon + math.degrees(dx), math.degrees(y)))
+        for path in (left, right):
+            path.append((1080, 90))
+        self.lifted = right + left[-2::-1]
+        self.wrapped = [((lon + 180) % 360 - 180, lat) for lon, lat in self.lifted]
+
+    def test_spiral_unwinds_on_return(self):
+        steps = [(b[0] - a[0] + 180) % 360 - 180 for a, b in zip(self.wrapped, self.wrapped[1:])]
+        tip = self.wrapped.index((0, 90))
+        self.assertAlmostEqual(math.fsum(steps[:tip]), 1080)
+        self.assertAlmostEqual(math.fsum(steps[tip:]), -1080)
+        self.assertEqual(self.wrapped[0], self.wrapped[-1])
+
+    def test_cut_three_turn_pole_to_pole_strip(self):
+        source = pico.Polygon([self.wrapped])
+        data = pico.todict(source)
+        self.assertEqual(data["type"], "MultiPolygon")
+        self.assertEqual(len(data["coordinates"]), 4)
+        self.assertEqual(data["bbox"], [-180, -90, 180, 90])
+        self.assertEqual(bbox.geom_bbox(source), data["bbox"])
+        self.assertEqual(pico.todict(source, antimeridian_cutting=False)["bbox"], data["bbox"])
+
+        def area(ring):
+            return math.fsum(a[0]*b[1] - b[0]*a[1] for a, b in zip(ring, ring[1:])) / 2
+
+        total = 0
+        for (shell,) in data["coordinates"]:
+            self.assertEqual(shell[0], shell[-1])
+            self.assertTrue(all(abs(b[0] - a[0]) < 180 for a, b in zip(shell, shell[1:])))
+            self.assertGreater(area(shell), 0)
+            total += area(shell)
+        self.assertAlmostEqual(total, abs(area(self.lifted)), places=7)
+
+        # Compare all six shore crossings along each meridian with the source.
+        # Each cut piece should retain the thin strip at the correct latitude.
+        def crossings(ring, x):
+            return [v + (x-u) * (b-v) / (a-u)
+                    for (u, v), (a, b) in zip(ring, ring[1:]) if min(u, a) < x < max(u, a)]
+
+        for lon in (-95, 95):
+            expected = sorted(y for turn in range(4) for y in crossings(self.lifted, lon + turn*360))
+            actual = sorted(y for (shell,) in data["coordinates"] for y in crossings(shell, lon))
+            self.assertEqual(len(expected), 6)
+            self.assertEqual(len(actual), 6)
+            for a, b in zip(actual, expected):
+                self.assertAlmostEqual(a, b)
+        wire = pico.tostring(source, write_bbox=False)
+        self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
+    def test_spiral_with_holes_on_different_turns(self):
+        # In continuous longitude the shell and the holes are parallelograms.
+        # The long hole crosses the seam three times. The two small holes
+        # occupy the same canonical longitudes on different turns.
+        def band(west, east, lower, upper):
+            stations = [west, *range(west + 90, east, 90), east]
+            points = ([(x, x / 12 + lower) for x in stations] +
+                      [(x, x / 12 + upper) for x in reversed(stations)])
+            return [((x + 180) % 360 - 180, y) for x, y in points]
+
+        shell = band(0, 1080, -50, -40)
+        holes = [band(90, 990, -47, -45), band(30, 60, -44, -42),
+                 band(750, 780, -44, -42)]
+        expected_area = 1080 * 10 - 900 * 2 - 2 * 30 * 2
+        for start, reverse in ((0, False), (10, True), (20, False)):
+            rings = [shell[start:] + shell[:start], *holes]
+            source = pico.Polygon([r[::-1] if reverse else r for r in rings])
+            with self.subTest(start=start, reverse=reverse):
+                data = pico.todict(source)
+                self.assertEqual(data["type"], "MultiPolygon")
+                parts = data["coordinates"]
+                self.assertEqual(sum(len(part) - 1 for part in parts), 2)
+                self.assertEqual(sum((x*v - y*u) / 2 for part in parts for ring in part
+                                     for (x, y), (u, v) in zip(ring, ring[1:])), expected_area)
+                # The midpoint of each small hole must be in a hole in the
+                # corresponding strip. Their longitude is identical.
+                for x in (45, 765):
+                    latitude = x / 12 - 43
+                    owners = [hole for part in parts for hole in part[1:]
+                              if min(p[1] for p in hole) < latitude < max(p[1] for p in hole)]
+                    self.assertEqual(len(owners), 1)
+                    self.assertEqual({p[0] for p in owners[0]}, {30, 60})
+                wire = pico.tostring(source, write_bbox=False)
+                self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
+    def test_sheared_polygons_preserve_point_membership(self):
+        # (x, y) -> (x + k*y mod 360, y) is invertible on the cylinder.
+        # It turns this notched rectangle and its hole into a many-turn test
+        # polygon whose expected membership is known without clipping it.
+        shell = [(-30, -40), (30, -40), (30, -20), (10, -20),
+                 (10, -4), (30, -4), (30, 40), (-30, 40), (-30, -40)]
+        hole = [(-8, 4), (-8, 16), (8, 16), (8, 4), (-8, 4)]
+
+        def inside(ring, x, y):
+            return sum((y0 > y) != (y1 > y) and x < x0 + (x1-x0)*(y-y0)/(y1-y0)
+                       for (x0, y0), (x1, y1) in zip(ring, ring[1:])) % 2 == 1
+
+        for k in (1, 9, -19):
+            def longitude(x, y):
+                return (x + k*y + 180) % 360 - 180
+
+            def shear(ring):
+                points = []
+                for (x0, y0), (x1, y1) in zip(ring, ring[1:]):
+                    steps = max(1, abs(y1 - y0) // 4)
+                    for i in range(steps):
+                        x, y = x0 + (x1-x0)*i/steps, y0 + (y1-y0)*i/steps
+                        points.append((longitude(x, y), y))
+                return points
+
+            geometry = pico.Polygon([shear(shell), shear(hole)])
+            data = pico.todict(geometry)
+            parts = data["coordinates"] if data["type"] == "MultiPolygon" else [data["coordinates"]]
+            for x in (-40.5, -24.5, -6.5, 6.5, 20.5, 40.5):
+                for y in range(-45, 46, 8):
+                    lon = longitude(x, y)
+                    actual = any(inside(s, lon, y) and not any(inside(h, lon, y) for h in holes)
+                                 for s, *holes in parts)
+                    expected = (-30 < x < 30 and -40 < y < 40
+                                and not (x > 10 and -20 < y < -4)
+                                and not (-8 < x < 8 and 4 < y < 16))
+                    self.assertEqual(actual, expected, (k, x, y))
 
 
 class AntimerdianTests(unittest.TestCase):
@@ -892,6 +1059,25 @@ class AntimerdianTests(unittest.TestCase):
         self.assert_polygon_parts(pico.MultiPolygon([result.coordinates]), [
             [shell[:2] + [(180, 5)] + shell[2:], [(175, 3), (175, 7), (180, 5), (175, 3)]],
         ])
+
+    def test_cut_nodes_hole_touching_the_middle_of_a_shell_edge(self):
+        shell = [(160, 0), (-160, 0), (-160, 20), (160, 20)]
+        hole = [(170, 20), (-170, 14), (174, 10)]
+        # At (170,20) the hole touches the top edge of the shell. The cut
+        # isolates the triangle above the hole even if the shell omits that
+        # collinear vertex.
+        expected = [
+            [[(160, 0), (180, 0), (180, 11.5), (174, 10),
+              (170, 20), (160, 20), (160, 0)]],
+            [[(170, 20), (180, 17), (180, 20), (170, 20)]],
+            [[(-180, 0), (-160, 0), (-160, 20), (-180, 20), (-180, 17),
+              (-170, 14), (-180, 11.5), (-180, 0)]],
+        ]
+        for top in (shell, [*shell[:3], (170, 20), shell[3]]):
+            source = pico.Polygon([top, hole])
+            self.assert_polygon_parts(pico.antimeridian.antimeridian_cut(source), expected)
+            wire = pico.tostring(source, write_bbox=False)
+            self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
 
     def test_multipolygon_cut_preserves_dimensions_and_members(self):
         crossing = [[(175, 0, 10), (-175, 0, 30), (-175, 10, 50),
@@ -1077,6 +1263,25 @@ class AntimerdianTests(unittest.TestCase):
         for cutting in (None, False):
             self.assertEqual(pico.todict(multi, antimeridian_cutting=cutting)["bbox"], [-180, -70, 180, 85])
 
+    def test_full_width_band_and_literal_cap_hole(self):
+        def frame(south, north):
+            return [(-180, south), (180, south), (180, north), (-180, north)]
+
+        for shell, hole, bounds in ((frame(10, 60), None, [-180, 10, 180, 60]),
+                                    (frame(10, 60), frame(40, 60), [-180, 10, 180, 40]),
+                                    (frame(-90, 90), [(-180, 90), (-60, 90), (60, 90), (180, 90),
+                                                      (180, 70), (70, 60), (-70, 65), (-180, 70)],
+                                     [-180, -90, 180, 70]),
+                                    ([(0, 10), (120, 10), (-120, 10)], frame(30, 90),
+                                     [-180, 10, 180, 30])):
+            source = pico.Polygon([shell, hole] if hole else [shell])
+            with self.subTest(bounds=bounds):
+                self.assertEqual(bbox.geom_bbox(source), bounds)
+                self.assertEqual(pico.todict(source)["bbox"], bounds)
+                self.assertEqual(pico.todict(source, antimeridian_cutting=False)["bbox"], bounds)
+                wire = pico.tostring(source, write_bbox=False)
+                self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
     def test_world_frame_with_holes_crossing_the_seam_at_both_poles(self):
         frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
         top = [(175, 85), (175, 90), (-175, 90), (-175, 85)]
@@ -1143,9 +1348,8 @@ class AntimerdianTests(unittest.TestCase):
             near = Decimal("89.9999")
             source = pico.Polygon([[(0, 90), (120, near), (-120, 0)]])
             self.assertEqual(pico.todict(source)["bbox"], [-180, 0, 180, 90])
-            incomplete = [(-180, -90), (180, -90), (180, near), (-180, near)]
-            with self.assertRaisesRegex(ValueError, "degenerate ring"):
-                pico.todict(pico.Polygon([incomplete]))
+            band = [(-180, -90), (180, -90), (180, near), (-180, near)]
+            self.assertEqual(pico.todict(pico.Polygon([band]))["bbox"], [-180, -90, 180, near])
         near = Decimal("89.99999999999999999999999999999")
         with self.assertRaisesRegex(ValueError, "rounds onto the seam or a pole"):
             pico.todict(pico.Polygon([[(0, 90), (120, near), (-120, 0)]]))
@@ -1196,27 +1400,63 @@ class AntimerdianTests(unittest.TestCase):
         self.assertEqual(area, 30000)
         self.assertEqual(pico.todict(source, antimeridian_cutting=False)["bbox"], data["bbox"])
 
-    def test_unsupported_or_ambiguous_polygon_cut(self):
-        cases = [
-            ([(0, 80), (120, 80), (-120, 80), (0, 81), (120, 81), (-120, 81), (0, 80)],
-             "winds more than once"),
-            ([(0, 90), (120, 90), (-120, 80), (0, 90)], "isolated pole contact"),
-            ([(0, 90), (90, 70), (170, 90), (-120, 80), (0, 90)], "isolated pole contact"),
-            ([(0, -90), (120, 90), (-120, 0), (0, -90)], "isolated pole contact"),
-            ([(100, 0), (-80, 0), (-100, 10), (100, 0)], "ambiguous 180-degree edge"),
-        ]
-        for shell, message in cases:
-            with self.subTest(shell=shell):
-                polygon = pico.Polygon([shell])
-                with self.assertRaisesRegex(ValueError, message):
-                    pico.todict(polygon)
-                self.assertEqual(pico.todict(polygon, antimeridian_cutting=False)["type"],
-                                 "Polygon")
+    def test_cut_winding_rings_with_pole_contacts_and_half_turns(self):
+        # Each boundary is a graph of latitude against eastward longitude.
+        # Integrating the trapezoids above the graph gives its north cap.
+        for vertices in ([(0, 90), (120, 90), (240, 80)],
+                         [(0, 90), (90, 70), (170, 90), (240, 80)],
+                         [(0, -90), (120, 90), (240, 0)],
+                         [(-100, 10), (-80, 0), (100, 0)]):
+            closed = vertices + [(vertices[0][0] + 360, vertices[0][1])]
+            cap = sum((u-x) * (90 - (v+y)/2) for (x, y), (u, v) in zip(closed, closed[1:]))
+            shell = [((x + 180) % 360 - 180, y) for x, y in vertices]
+            for ring, expected in ((shell, cap), (shell[::-1], 64800 - cap)):
+                for start in range(len(ring)):
+                    source = pico.Polygon([ring[start:] + ring[:start]])
+                    with self.subTest(shell=vertices, expected=expected, start=start):
+                        data = pico.todict(source)
+                        parts = (data["coordinates"] if data["type"] == "MultiPolygon"
+                                 else [data["coordinates"]])
+                        self.assertAlmostEqual(sum((x*v - y*u)/2 for (boundary,) in parts
+                                                   for (x, y), (u, v) in zip(boundary, boundary[1:])),
+                                               expected, places=8)
+                        wire = pico.tostring(source, write_bbox=False)
+                        self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False),
+                                         wire)
 
-    def test_polygon_cut_rejects_intersections_that_round_together(self):
+    def test_reject_ring_winding_twice(self):
+        shell = [(0, 80), (120, 80), (-120, 80), (0, 81), (120, 81), (-120, 81)]
+        polygon = pico.Polygon([shell])
+        with self.assertRaisesRegex(ValueError, "winds more than once"):
+            pico.todict(polygon)
+
+    def test_polygon_cut_keeps_adjacent_seam_intersections_distinct(self):
         shell = [(100, 39), (-179.99999999999997, 40), (100, 41), (100, 39)]
-        with self.assertRaisesRegex(ValueError, "collapse at floating-point precision"):
-            pico.todict(pico.Polygon([shell]))
+        source = pico.Polygon([shell])
+        data = pico.todict(source)
+        self.assertEqual(data["type"], "MultiPolygon")
+        cuts = [{p[1] for p in ring if abs(p[0]) == 180} for (ring,) in data["coordinates"]]
+        self.assertEqual(cuts[0], cuts[1])
+        self.assertEqual(len(cuts[0]), 2)
+        self.assertTrue(any(shell[1] in ring for (ring,) in data["coordinates"]))
+        wire = pico.tostring(source, write_bbox=False)
+        self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
+    def test_multipolygon_preserves_disjoint_seam_intervals(self):
+        # These triangles meet only at the eastern tip. The four intersections
+        # are distinct in exact arithmetic but all round to the same float.
+        tip = (math.nextafter(-180, 0), 40)
+        triangles = [[[(100, y), tip, (100, y + 1)]] for y in (36, 38)]
+        source = pico.MultiPolygon(triangles)
+        data = pico.todict(source)
+        self.assertEqual(len(data["coordinates"]), 4)
+        east = [r for (r,) in data["coordinates"] if tip in r]
+        self.assertEqual(len(east), 2)
+        intervals = sorted(sorted({y for x, y in r if x == -180}) for r in east)
+        self.assertEqual([len(i) for i in intervals], [2, 2])
+        self.assertLess(intervals[0][1], intervals[1][0])
+        wire = pico.tostring(source, write_bbox=False)
+        self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
 
     def test_polygon_crossing_near_180_degree_threshold(self):
         a, b = 179.99999999999997, -3e-14

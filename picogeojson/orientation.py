@@ -1,15 +1,10 @@
-from collections.abc import Sequence
 from fractions import Fraction
 
 from ._typing import LineCoordinates
 
 
-def _isleft(p: Sequence[float | Fraction], p0: Sequence[float | Fraction],
-            p1: Sequence[float | Fraction]) -> bool:
-    return ((p1[0]-p0[0])*(p[1]-p0[1]) - (p[0]-p0[0])*(p1[1]-p0[1])) > 0
-
-# ensures that Polygon rings are counter-clockwise
 def is_counterclockwise(ring: LineCoordinates) -> bool:
+    """Determine a simple ring's winding from the turn at its lowest corner."""
     vertices = ring[:-1]
     count = len(vertices)
     corner = count - 1
@@ -31,10 +26,17 @@ def is_counterclockwise(ring: LineCoordinates) -> bool:
     while vertices[following][0] == xmin and vertices[following][1] == ymin:
         following = (following + 1) % count
 
-    before, at, after = vertices[previous], vertices[corner], vertices[following]
-    try:
-        return _isleft(before, at, after)
-    except (ArithmeticError, TypeError):
-        # Decimal and float coordinates are comparable but cannot be subtracted.
-        return _isleft(*((Fraction(p[0]), Fraction(p[1])) for p in (before, at, after)))
+    before, after = vertices[previous], vertices[following]
+    # At the lowest, leftmost corner, neighbours on opposite sides in x
+    # determine the turn by inspection. Both neighbours differ from the corner.
+    if before[0] <= xmin <= after[0]:
+        return before[0] != after[0]
+    if after[0] <= xmin <= before[0]:
+        return False
+
+    # For a narrow angle, rounded products can cancel even though the three
+    # source positions are distinct and noncollinear.
+    x, y = Fraction(xmin), Fraction(ymin)
+    return ((Fraction(after[0]) - x) * (Fraction(before[1]) - y)
+            > (Fraction(before[0]) - x) * (Fraction(after[1]) - y))
 

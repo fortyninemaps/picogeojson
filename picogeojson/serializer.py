@@ -1,19 +1,20 @@
 from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
+from math import gcd
 from os import PathLike
 from typing import Any, SupportsRound, TypeAlias, TypeVar, cast, overload
 
 import orjson
 
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
-                      PolygonCoordinates, Writable, WritablePath)
+                      PolygonCoordinates, Position, Writable, WritablePath)
 from .antimeridian import antimeridian_cut, _cut_multipolygon, _split_line
 from .bbox import _uncut_geojson_bbox, geojson_bbox
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
-from .polygon_clipping import _longitude_winding, _signed_area_twice
+from .polygon_clipping import _crosses_seam, _longitude_winding, _output_number_converter, _signed_area_twice
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
                     Geometry, GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon, _planar_polygon_rings)
@@ -37,8 +38,9 @@ serializer_args = """
         None (default) cuts geometries spanning the dateline if they use CRS84
         or the implicit GeoJSON default. True also raises ValueError for
         unsupported CRSs. False disables cutting. A split can change the
-        geometry type. Cutting encodes the enclosed pole of polar caps in
-        their coordinates. Ambiguous cuts raise ValueError.
+        geometry type. Cutting encodes polar caps and multi-turn strips in
+        their coordinates. A cut that cannot preserve distinct boundaries
+        at the output precision raises ValueError.
 
     write_bbox
         Attempt to write a `bbox` member (default True).
@@ -51,7 +53,9 @@ serializer_args = """
     precision
         If set, rounds output coordinates and drops polygon parts and holes
         whose rings have zero area after rounding. If all parts are dropped,
-        the polygon is written as an empty GeometryCollection.
+        the polygon is written as an empty GeometryCollection. A rounded
+        edge that needs a collinear subdivision to keep its longitude
+        direction must have room for it on the requested decimal grid.
     """
 
 @docstring_insert(serializer_args)
@@ -69,6 +73,7 @@ class Serializer:
         self.antimeridian_cutting = antimeridian_cutting
         self.write_bbox = write_bbox
         self.write_crs = write_crs
+        self._precision = precision
         self.prepare_coords: Callable[[Coordinates], Coordinates]
         if precision is None:
             self.prepare_coords = identity
@@ -152,6 +157,9 @@ class Serializer:
                 for shell, *holes in polygons
                 if _has_rounded_area(shell, polar)
             ]
+            if cut and self._precision is not None:
+                polygon_parts = [[_short_rounded_edges(ring, self._precision) for ring in part]
+                                 for part in polygon_parts]
             if not polygon_parts:
                 return self._geometry_collection_asdict(GeometryCollection([], geom.crs),
                                                         root, inherited_crs)
@@ -302,6 +310,30 @@ def _has_rounded_area(ring: LineCoordinates, polar: bool) -> bool:
     xy = [tuple(Fraction(value if isinstance(value, int) else str(value))
                 for value in point[:2]) for point in ring]
     return _signed_area_twice(xy) != 0 or (polar and _longitude_winding(ring) in (-1, 1))
+
+
+def _short_rounded_edges(ring: LineCoordinates, digits: int) -> LineCoordinates:
+    """Keep a rounded edge from switching hemispheres on the next read."""
+    result: list[Position] | None = None
+    for i, (a, b) in enumerate(zip(ring, ring[1:])):
+        if -180 <= a[0] <= 180 and -180 <= b[0] <= 180 and _crosses_seam(a[0], b[0]):
+            if result is None:
+                result = list(ring[:i + 1])
+            start = tuple(Fraction(str(v)) for v in a)
+            delta = tuple(Fraction(str(v)) - u for u, v in zip(start, b))
+            scale = Fraction(10) ** digits
+            # The lattice points on a segment divide it into gcd(dx, dy)
+            # equal steps. An off-line knot could close a narrow strip.
+            steps = gcd(int(delta[0] * scale), int(delta[1] * scale))
+            if steps < 2:
+                raise ValueError("rounded polygon edge cannot be subdivided at the requested precision")
+            as_number = _output_number_converter((ring,))
+            for step in sorted({steps // 2, (steps + 1) // 2}):
+                point = [as_number(round(v + d * step / steps, digits)) for v, d in zip(start, delta)]
+                result.append(point)
+        if result is not None:
+            result.append(b)
+    return ring if result is None else result
 
 
 @overload

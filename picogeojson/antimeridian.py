@@ -4,7 +4,7 @@ from typing import cast, overload
 from ._typing import CRS, LineCoordinates, Position
 from .crs import _require_antimeridian_cutting_crs
 from .orientation import is_counterclockwise
-from .polygon_clipping import clip_polygon
+from .polygon_clipping import clip_polygon, clip_polygons
 from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
                     GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
@@ -65,7 +65,7 @@ def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
         return [coordinates]
 
     start = coordinates[0]
-    part = [start]
+    part: list[Position] = [start]
     parts: list[LineCoordinates] = []
     leading_seam = abs(start[0]) == 180
 
@@ -107,7 +107,7 @@ def _split_line(coordinates: LineCoordinates) -> list[LineCoordinates]:
 def _cut_multipolygon(obj: MultiPolygon, *, reuse_validated: bool = False) -> MultiPolygon:
     """Clip a MultiPolygon, allowing reuse when the caller has validated its rings."""
     coordinates = obj.coordinates
-    polygons = [part for polygon in coordinates for part in clip_polygon(polygon)]
+    polygons = clip_polygons(coordinates)
     if (reuse_validated and type(coordinates) is list and len(polygons) == len(coordinates)
             and all(part is polygon for part, polygon in zip(polygons, coordinates))
             and all(type(polygon) is list
@@ -144,9 +144,12 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
 
     Touching the antimeridian may normalise seam longitudes without changing
     geometry type. Cutting polygons assumes the shorter longitude path along
-    each edge. A ring winding once around a pole takes its enclosed side
-    from its direction, with filled area on its left. Cutting encodes the
-    cap with pole vertices. Ambiguous cuts raise ValueError.
+    each edge, keeping the supplied direction for an exact half turn.
+    Each shore of a strip can make any number of turns. A ring winding
+    once around a pole takes its enclosed side from its direction, with
+    filled area on its left. Cutting encodes the cap with pole vertices.
+    A cut that cannot preserve the topology at binary64 precision raises
+    ValueError.
     """
     return _antimeridian_cut(obj, None)
 
