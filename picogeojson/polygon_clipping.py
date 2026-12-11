@@ -2,32 +2,29 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from decimal import Decimal
 from fractions import Fraction
-from functools import cache
 from itertools import islice, pairwise
 from math import ceil, floor
-from numbers import Rational
-from operator import itemgetter
 from typing import NamedTuple, TypeAlias
 
 from ._typing import LineCoordinates, PolygonCoordinates, Position
-from .clipping_precision import ExactPolygon, certify_conversion, needs_seam_rounding, place_seam_latitudes
+from .clipping_precision import (ExactPolygon, certify_conversion, needs_seam_rounding,
+                                 output_number_converter, place_seam_latitudes)
 from .clipping_topology import Edge, VertexIndex, XY, node_contacts
+from .longitude import LongitudeFrame, crosses_seam, spans_hemispheres
+from .orientation import signed_area_twice
 
 
 _Position: TypeAlias = tuple[Fraction, ...]
 _Ring: TypeAlias = list[_Position]
 _Segment: TypeAlias = tuple[_Position, _Position]
-_longitude: Callable[[Position], float] = itemgetter(0)
-_JSON_INT_MIN = -(1 << 63)
-_JSON_INT_MAX = (1 << 64) - 1
 
 
 class PreparedPolygon(NamedTuple):
     source: PolygonCoordinates
     exact_parts: list[ExactPolygon] | None
     needs_half_turn_repair: bool
+    check_frame: bool = False
 
     def seam_pins(self) -> Iterator[Fraction]:
         """Find authored seam latitudes retained by this member after cutting."""
@@ -41,26 +38,19 @@ class PreparedPolygon(NamedTuple):
 
 def clip_polygon(coordinates: PolygonCoordinates) -> list[PolygonCoordinates]:
     """Cut normalised longitude/latitude rings at the antimeridian."""
-    member = prepare_polygon(coordinates)
-    if member.exact_parts is None:
-        return [member.source]
-    exact, latitudes = place_seam_latitudes(member.exact_parts, pinned=member.seam_pins())
-    result = _encode_polygons(exact, _output_number_converter(member.source), latitudes)
-    if member.needs_half_turn_repair or _has_high_precision_xy(member.source):
-        return _check_encoded_boundaries(exact, result, member.needs_half_turn_repair)
-    return result
+    return clip_polygons([coordinates])
 
 
 def prepare_polygon(coordinates: PolygonCoordinates) -> PreparedPolygon:
     """Prepare the rings and cut them into exact parts when required."""
-    frame = frame_latitudes(coordinates[0])
+    frame = LongitudeFrame.from_ring(coordinates[0])
     if frame is not None:
         refined = _subdivide_frame(coordinates[0])
         if refined is not coordinates[0]:
             coordinates = [refined, *coordinates[1:]]
     crosses, unstable = False, False
     for ring in coordinates:
-        if _spans_hemispheres(ring):
+        if spans_hemispheres(ring):
             for a, b in pairwise(ring):
                 x, u = a[0], b[0]
                 if crosses_seam(x, u):
@@ -68,36 +58,45 @@ def prepare_polygon(coordinates: PolygonCoordinates) -> PreparedPolygon:
                 elif ((type(x) not in (int, float) or type(u) not in (int, float))
                       and -180 <= x <= 180 and -180 <= u <= 180 and crosses_seam(float(x), float(u))):
                     unstable = True
-    if ((not crosses and not unstable
-         and not any(frame_latitudes(hole) is not None or
-                     (frame is not None and any(p[0] in (-180, 180) or p[1] in frame for p in hole))
-                     for hole in coordinates[1:]))
-            or any(not -180 <= p[0] <= 180 for ring in coordinates for p in ring)):
+    touches_frame = any(LongitudeFrame.from_ring(hole) is not None or
+                        (frame is not None and any(p[0] in (-180, 180) or p[1] in frame for p in hole))
+                        for hole in coordinates[1:])
+    if not (crosses or unstable or touches_frame):
+        # A frame may only need subdivision. Its parallels must still remain
+        # distinct from one another and from neighboring members on encoding.
+        return PreparedPolygon(coordinates, None, False,
+                               check_frame=frame is not None and _has_high_precision_xy(coordinates))
+    if any(not -180 <= p[0] <= 180 for ring in coordinates for p in ring):
         return PreparedPolygon(coordinates, None, False)
 
     shell, pole = _unwrap(coordinates[0], exterior=True)
-    rings = [(shell, True)] if frame is None else []
-    # A full-width frame begins filled between its two parallels. A winding
-    # shell begins filled at its selected pole. Contractible shells contribute
-    # their closed boundary directly, regardless of their lifted width.
-    parallels = ({Fraction(frame[0]): -1, Fraction(frame[1]): 1} if frame is not None
-                 else {Fraction(pole * 90): pole} if pole else {})
+    limits = frame if frame is not None else LongitudeFrame.for_pole(pole)
+    parallels = {Fraction(y): side for y, side in zip(limits, (-1, 1)) if y is not None}
+    # The boundary sweep supplies the seam sides and limiting parallels.
+    # A non-rectangular band also contributes its varying shore directly.
+    boundaries: list[Iterable[_Segment]] = []
+    if frame is None:
+        boundaries.append(_periodic_segments(shell))
+    else:
+        boundaries.append((a, b) for a, b in pairwise(shell)
+                          if not (a[0] == b[0] and a[0] in (-180, 180))
+                          and not (a[1] == b[1] and a[1] in frame))
     for hole_coordinates in coordinates[1:]:
-        hole_frame = frame_latitudes(hole_coordinates)
+        hole_frame = LongitudeFrame.from_ring(hole_coordinates)
         if hole_frame is not None:
             hole_coordinates = _subdivide_frame(hole_coordinates)
         hole, hole_pole = _unwrap(hole_coordinates, exterior=False)
-        if frame is not None and any(not frame[0] <= p[1] <= frame[1] for p in hole):
+        if frame is not None and any((frame.south is not None and p[1] < frame.south)
+                                     or (frame.north is not None and p[1] > frame.north) for p in hole):
             raise ValueError("polygon hole lies outside its full-width frame")
         if hole_pole:
             latitude = Fraction(hole_pole * 90)
             if parallels.get(latitude) != hole_pole:
                 raise ValueError("a pole-winding hole requires a shell enclosing that pole")
             del parallels[latitude]
-        rings.append((hole, hole_frame is None))
+        boundaries.append(_periodic_segments(hole) if hole_frame is None else pairwise(hole))
 
-    segments = ((owner, a, b) for owner, (ring, periodic) in enumerate(rings)
-                for a, b in (_periodic_segments(ring) if periodic else pairwise(ring)))
+    segments = ((owner, a, b) for owner, boundary in enumerate(boundaries) for a, b in boundary)
     polygons = _clip_strip(segments, parallels=parallels,
                            frame=shell if frame is not None else None,
                            multiple_rings=len(coordinates) > 1)
@@ -107,44 +106,19 @@ def prepare_polygon(coordinates: PolygonCoordinates) -> PreparedPolygon:
 
 
 def frame_latitudes(ring: LineCoordinates) -> tuple[float, float] | None:
-    """Recognise one literal traversal of a rectangle spanning both seam sides."""
-    first = ring[0]
-    if ((first[0] not in (-180, 180) and first[1] != ring[1][1])
-            or first[0] != ring[-1][0] or first[1] != ring[-1][1]):
+    """Return the two parallels of a rectangular full-width frame."""
+    frame = LongitudeFrame.from_ring(ring)
+    if frame is None or frame.south is None or frame.north is None:
         return None
-    horizontal: dict[bool, float] = {}
-    counterclockwise = None
-    circuits = 0
-    for a, b in pairwise(ring):
-        x, y = a[0], a[1]
-        u, v = b[0], b[1]
-        if not (-180 <= u <= 180 and -90 <= v <= 90):
-            return None
-        if x == u and y == v:
-            continue
-        if y == v:
-            eastward = u > x
-            if horizontal.setdefault(eastward, y) != y:
-                return None
-            if x <= 0 < u:
-                circuits += 1
-        elif x == u and x in (-180, 180):
-            forward = (v > y) == (x == 180)
-            if counterclockwise is not None and counterclockwise != forward:
-                return None
-            counterclockwise = forward
-        else:
-            return None
-    if (circuits != 1 or len(horizontal) != 2 or horizontal[True] == horizontal[False]
-            or counterclockwise != (horizontal[True] < horizontal[False])):
-        return None
-    return min(horizontal.values()), max(horizontal.values())
+    return frame.south, frame.north
 
 
 def _subdivide_frame(ring: LineCoordinates) -> LineCoordinates:
     refined: list[Position] = [ring[0]]
-    as_number = _output_number_converter((ring,))
+    as_number = output_number_converter((ring,))
     for a, b in pairwise(ring):
+        if a[1] != b[1] and crosses_seam(a[0], b[0]):
+            raise ValueError("ambiguous sloping frame edge requires intermediate longitudes")
         if a[1] == b[1] and abs(Fraction(a[0]) - Fraction(b[0])) >= 180:
             start, end = tuple(map(Fraction, a)), tuple(map(Fraction, b))
             west, east = sorted((start[0], end[0]))
@@ -155,6 +129,10 @@ def _subdivide_frame(ring: LineCoordinates) -> LineCoordinates:
                                          for v, w, n in zip(a, b, point)))
         refined.append(b)
     return refined if len(refined) != len(ring) else ring
+
+
+def exact_polygon(polygon: PolygonCoordinates) -> ExactPolygon:
+    return [[tuple(map(Fraction, p)) for p in ring] for ring in polygon]
 
 
 def _has_high_precision_xy(polygon: PolygonCoordinates) -> bool:
@@ -191,58 +169,8 @@ def _check_encoded_boundaries(exact: list[ExactPolygon], output: list[PolygonCoo
                 for i, p in enumerate(ring):
                     if p[0] == 0 and p[1] in latitudes:
                         ring[i] = (p[0], Fraction(latitudes[p[1]]), *p[2:])
-        result.extend(_encode_polygons([polygon], _output_number_converter(source), {}))
+        result.extend(_encode_polygons([polygon], output_number_converter(source), {}))
     return result
-
-
-def crosses_seam(a: float, b: float) -> bool:
-    try:
-        delta: float | Fraction = abs(a - b)
-        if delta != 180 and not isinstance(delta, Decimal):
-            return delta > 180
-    except (TypeError, ArithmeticError):
-        pass
-    # Floats can round to 180, and Decimal subtraction uses the active context.
-    return abs(Fraction(a) - Fraction(b)) > 180
-
-
-def _spans_hemispheres(ring: LineCoordinates) -> bool:
-    # A short edge between normalised longitudes in one hemisphere cannot
-    # cross the seam. Check the common case without a Python loop over edges.
-    if ring[0][0] >= 0:
-        return min(map(_longitude, ring)) < 0
-    return max(map(_longitude, ring)) > 0
-
-
-def _longitude_winding(ring: LineCoordinates) -> int:
-    return longitude_coverage(ring)[0]
-
-
-def longitude_coverage(ring: LineCoordinates) -> tuple[int, bool]:
-    """Return signed longitude winding and whether the lift spans at least 360°."""
-    if not _spans_hemispheres(ring):
-        return 0, False
-    if frame_latitudes(ring) is not None:
-        return 0, True
-
-    turns = 0
-    # Compare (turn, longitude) pairs directly. The order agrees with lifted
-    # longitude, including equivalent 180/-180 strip endpoints.
-    west = east = (0, ring[0][0])
-    for a, b in pairwise(ring):
-        if crosses_seam(a[0], b[0]):
-            turns += 1 if b[0] < a[0] else -1
-        current = (turns, b[0])
-        if current < west:
-            west = current
-        if current > east:
-            east = current
-    strips = east[0] - west[0]
-    full = (strips > 1 or (strips == 1 and east[1] >= west[1])
-            or (strips == 0 and west[1] == -180 and east[1] == 180))
-    if (turns or full) and any(not (-180 <= p[0] <= 180 and -90 <= p[1] <= 90) for p in ring):
-        return 0, False
-    return turns, full
 
 
 def _shift(point: _Position, longitude_offset: int) -> _Position:
@@ -290,12 +218,12 @@ def _unwrap(coordinates: LineCoordinates, exterior: bool) -> tuple[_Ring, int]:
             raise ValueError("cannot cut a polygon ring that winds more than once around a pole")
         if any(not -90 <= point[1] <= 90 for point in ring):
             raise ValueError("a winding ring requires geographic latitude coordinates")
-        if len(ring) < 4:
-            raise ValueError("cannot cut a polygon with a degenerate ring")
+        # The lift is open. Two half turns suffice even if the closing
+        # seam aliases merged. The assembled planar cycles must have area.
         # The exterior has filled area on its left. A hole encloses the
         # opposite side of its own directed boundary.
         return ring, (offset if exterior else -offset) // 360
-    area = _signed_area_twice(ring)
+    area = signed_area_twice(ring)
     if len(ring) < 4 or ring[0] != ring[-1] or area == 0:
         raise ValueError("cannot cut a polygon with a degenerate ring")
     return (ring if (area > 0) == exterior else ring[::-1]), 0
@@ -310,10 +238,6 @@ def _periodic_segments(ring: _Ring) -> Iterator[_Segment]:
         last = floor((east + 180) / 360)
         for turn in range(first, last + 1):
             yield _shift(a, -360 * turn), _shift(b, -360 * turn)
-
-def _signed_area_twice(ring: Sequence[_Position]) -> Fraction | int:
-    return sum(a[0] * b[1] - b[0] * a[1] for a, b in pairwise(ring))
-
 
 def _point_location(point: _Position, ring: Sequence[_Position]) -> int:
     """ Return 1 inside, -1 outside, and 0 on the boundary. """
@@ -483,7 +407,7 @@ def _assemble_polygons(edges: Sequence[Edge]) -> list[list[list[XY]]]:
     shells: list[list[list[XY]]] = []
     holes: list[list[XY]] = []
     for boundary in _trace_rings(edges):
-        area = _signed_area_twice(boundary)
+        area = signed_area_twice(boundary)
         if area > 0:
             shells.append([boundary])
         elif area < 0:
@@ -566,33 +490,6 @@ def _trace_rings(edges: Sequence[Edge]) -> Iterator[list[XY]]:
             index = successors[index]
 
 
-def _output_number_converter(source: PolygonCoordinates) -> Callable[[Fraction], float]:
-    @cache
-    def wide_number_type() -> type[float]:
-        representation: type[float] = float
-        ordinates = (v for ring in source for point in ring for v in islice(point, 2, None))
-        for v in ordinates:
-            if _JSON_INT_MIN <= v <= _JSON_INT_MAX:
-                continue
-            if isinstance(v, Rational) and v.denominator == 1:
-                return int
-            if isinstance(v, Decimal):
-                representation = type(v)
-        return representation
-
-    def as_number(value: Fraction) -> float:
-        if value.denominator == 1:
-            n = value.numerator
-            # Large finite floats can also be whole numbers. Preserve explicit
-            # integer ordinates, but avoid manufacturing an unencodable integer.
-            if _JSON_INT_MIN <= n <= _JSON_INT_MAX:
-                return n
-            return wide_number_type()(n)
-        return float(value)
-
-    return as_number
-
-
 def _encode_polygons(polygons: Sequence[ExactPolygon], as_number: Callable[[Fraction], float],
                      latitudes: dict[Fraction, float]) -> list[PolygonCoordinates]:
     exact_vertices: dict[tuple[float, ...], _Position] = {}
@@ -614,10 +511,8 @@ def _encode_polygons(polygons: Sequence[ExactPolygon], as_number: Callable[[Frac
 
 def clip_polygons(coordinates: Sequence[PolygonCoordinates]) -> list[PolygonCoordinates]:
     """Cut each member and round shared seam latitudes consistently across members."""
-    if len(coordinates) == 1:
-        return clip_polygon(coordinates[0])
     prepared = [prepare_polygon(member) for member in coordinates]
-    if all(member.exact_parts is None for member in prepared):
+    if all(member.exact_parts is None and not member.check_frame for member in prepared):
         return [member.source for member in prepared]
 
     repair = any(member.needs_half_turn_repair for member in prepared)
@@ -635,7 +530,7 @@ def clip_polygons(coordinates: Sequence[PolygonCoordinates]) -> list[PolygonCoor
             exact.extend(member.exact_parts)
             to_encode[i] = slice(start, len(exact))
         elif moving or check:
-            part = [[tuple(map(Fraction, p)) for p in ring] for ring in member.source]
+            part = exact_polygon(member.source)
             exact.append(part)
             if moving and needs_seam_rounding(part):
                 to_encode[i] = slice(start, len(exact))
@@ -648,9 +543,16 @@ def clip_polygons(coordinates: Sequence[PolygonCoordinates]) -> list[PolygonCoor
     result = []
     for i, member in enumerate(prepared):
         if i in to_encode:
-            result.extend(_encode_polygons(exact[to_encode[i]], _output_number_converter(member.source), latitudes))
+            result.extend(_encode_polygons(exact[to_encode[i]], output_number_converter(member.source), latitudes))
         else:
             result.append(member.source)
     if check:
-        return _check_encoded_boundaries(exact, result, repair)
+        result = _check_encoded_boundaries(exact, result, repair)
+    # A cut can itself produce a full-width frame. Normalize its half turns
+    # now so that a second cut leaves the same coordinates.
+    for i, part in enumerate(result):
+        if LongitudeFrame.from_ring(part[0]) is not None:
+            shell = _subdivide_frame(part[0])
+            if shell is not part[0]:
+                result[i] = [shell, *part[1:]]
     return result

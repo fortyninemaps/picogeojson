@@ -1,4 +1,10 @@
 Unreleased
+- Cut polar caps, full-width bands and multi-turn strips, including holes
+  crossing the date line. Geographic bounds account for enclosed poles
+  and can wrap across the date line for separated components.
+- Preserve the longitude path when rounding a line or polygon and reject
+  unrepresentable boundaries. Restore rounded ring orientation and discard
+  parts entirely consumed by their rounded holes.
 - LineStrings and Polygons now agree on whether an edge crosses the
   antimeridian when its longitude difference rounds to 180 degrees.
 - Removed antimeridian.contains and validators.depth1 through validators.depth4.

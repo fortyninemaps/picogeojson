@@ -1,16 +1,85 @@
-"""Round seam latitudes to floats while preserving the clipped boundary graph."""
+"""Preserve clipped boundaries when converting coordinates to output numbers."""
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from decimal import Decimal
 from fractions import Fraction
 from functools import cache
-from itertools import pairwise
-from math import inf, nextafter
+from itertools import islice, pairwise
+from math import gcd, inf, nextafter
+from numbers import Rational
 
+from ._typing import LineCoordinates, PolygonCoordinates, Position
 from .clipping_topology import VertexIndex, XY
+from .longitude import crosses_seam
 
 
 ExactPolygon = list[list[tuple[Fraction, ...]]]
+
+
+_JSON_INT_MIN = -(1 << 63)
+_JSON_INT_MAX = (1 << 64) - 1
+
+
+def output_number_converter(source: PolygonCoordinates) -> Callable[[Fraction], float]:
+    @cache
+    def wide_number_type() -> type[float]:
+        representation: type[float] = float
+        ordinates = (v for ring in source for point in ring for v in islice(point, 2, None))
+        for v in ordinates:
+            if _JSON_INT_MIN <= v <= _JSON_INT_MAX:
+                continue
+            if isinstance(v, Rational) and v.denominator == 1:
+                return int
+            if isinstance(v, Decimal):
+                representation = type(v)
+        return representation
+
+    def as_number(value: Fraction) -> float:
+        if value.denominator == 1:
+            n = value.numerator
+            # Large finite floats can also be whole numbers. Preserve explicit
+            # integer ordinates, but avoid manufacturing an unencodable integer.
+            if _JSON_INT_MIN <= n <= _JSON_INT_MAX:
+                return n
+            return wide_number_type()(n)
+        return float(value)
+
+    return as_number
+
+
+def short_output_edges(path: LineCoordinates, digits: int | None, *, frame: bool = False) -> LineCoordinates:
+    """Keep the intended route on reload, including newly flat frame edges."""
+    # The splitter has already classified native, unrounded longitudes.
+    if digits is None and all(type(p[0]) in (int, float) for p in path):
+        return path
+    result: list[Position] | None = None
+    for i, (a, b) in enumerate(pairwise(path)):
+        x, u = a[0], b[0]
+        half_turn = frame and a[1] == b[1] and abs(Fraction(x) - Fraction(u)) == 180
+        if half_turn or (-180 <= x <= 180 and -180 <= u <= 180
+                         and crosses_seam(float(x), float(u))
+                         and (digits is not None or not crosses_seam(x, u))):
+            if result is None:
+                result = list(path[:i + 1])
+            as_number = output_number_converter((path,))
+            if digits is None:
+                result.append([as_number((Fraction(v) + Fraction(w)) / 2)
+                               for v, w in zip(a, b)])
+            else:
+                start = tuple(Fraction(str(v)) for v in a)
+                delta = tuple(Fraction(str(v)) - v0 for v0, v in zip(start, b))
+                scale = Fraction(10) ** digits
+                # Only lattice points keep both the grid and the segment.
+                steps = gcd(int(delta[0] * scale), int(delta[1] * scale))
+                if steps < 2:
+                    raise ValueError("rounded edge cannot be subdivided at the requested precision")
+                for step in sorted({steps // 2, (steps + 1) // 2}):
+                    result.append([as_number(round(v + d * step / steps, digits))
+                                   for v, d in zip(start, delta)])
+        if result is not None:
+            result.append(b)
+    return path if result is None else result
 
 
 def certify_conversion(source: Sequence[ExactPolygon], target: Sequence[ExactPolygon]) -> None:

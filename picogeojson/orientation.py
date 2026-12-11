@@ -1,4 +1,6 @@
+from collections.abc import Sequence
 from fractions import Fraction
+from itertools import pairwise
 
 from ._typing import LineCoordinates
 
@@ -40,3 +42,6 @@ def is_counterclockwise(ring: LineCoordinates) -> bool:
     return ((Fraction(after[0]) - x) * (Fraction(before[1]) - y)
             > (Fraction(before[0]) - x) * (Fraction(after[1]) - y))
 
+
+def signed_area_twice(ring: Sequence[tuple[Fraction, ...]]) -> Fraction | int:
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in pairwise(ring))

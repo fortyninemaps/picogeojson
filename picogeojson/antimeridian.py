@@ -6,7 +6,8 @@ from typing import cast, overload
 from ._typing import CRS, LineCoordinates, Position
 from .crs import _require_antimeridian_cutting_crs
 from .orientation import is_counterclockwise
-from .polygon_clipping import clip_polygon, clip_polygons, crosses_seam
+from .longitude import crosses_seam
+from .polygon_clipping import clip_polygon, clip_polygons
 from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry,
                     GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon)
@@ -111,8 +112,10 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     MultiPolygon.
 
     Touching the antimeridian may normalise seam longitudes without changing
-    geometry type. Cutting polygons assumes the shorter longitude path along
-    each edge, keeping the supplied direction for an exact half turn.
+    geometry type. Lines and rings follow the shorter longitude step, keeping
+    the supplied direction for an exact half turn. Add intermediate vertices
+    to specify a longer route. A band with vertical sides at both -180 and
+    +180 and a complete parallel follows its literal span.
     Each shore of a strip can make any number of turns. A ring winding
     once around a pole takes its enclosed side from its direction, with
     filled area on its left. Cutting encodes the cap with pole vertices.

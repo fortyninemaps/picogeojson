@@ -12,7 +12,7 @@ from ._typing import (CRS, CoordinateTransform, FeatureID, LineCoordinates,
 from .crs import _supports_antimeridian_cutting
 from .orientation import is_counterclockwise
 from .funcs import true
-from .polygon_clipping import _longitude_winding
+from .longitude import longitude_coverage
 
 _Visited = TypeVar("_Visited")
 _Result = TypeVar("_Result")
@@ -41,18 +41,14 @@ def close_rings_inplace(obj: _Rings) -> _Rings:
 def as_closed_lists(obj: Iterable[object]) -> list[Any]:
     return close_rings_inplace(as_nested_lists(obj))
 
-class _PoleWindingRing(list[Position]):
-    """A ring whose geographic direction differs from its planar winding."""
-
-
 def _close_and_orient_ring(ring: list[Position], clockwise: bool, geographic: bool) -> LineCoordinates:
     if tuple(ring[0]) != tuple(ring[-1]):
         ring.append(ring[0])
     if clockwise is not is_counterclockwise(ring):
         return ring
     # Reversing a pole-winding ring would switch its enclosed pole.
-    if geographic and _longitude_winding(ring) in (-1, 1):
-        return _PoleWindingRing(ring)
+    if geographic and longitude_coverage(ring).winding in (-1, 1):
+        return ring
     return ring[::-1]
 
 def _prepare_polygon_rings(rings: list[list[Position]], geographic: bool) -> list[LineCoordinates]:
@@ -74,10 +70,8 @@ def multipolygon_converter(obj: Iterable[PolygonCoordinates],
 
 def _planar_polygon_rings(rings: PolygonCoordinates) -> PolygonCoordinates:
     # An untagged geometry may inherit a projected CRS at write time.
-    if not any(isinstance(ring, _PoleWindingRing) for ring in rings):
-        return rings
-    return [ring[::-1] if isinstance(ring, _PoleWindingRing) and bool(i) is is_counterclockwise(ring)
-            else ring for i, ring in enumerate(rings)]
+    return [ring[::-1] if bool(i) is is_counterclockwise(ring) else ring
+            for i, ring in enumerate(rings)]
 
 class After(Generic[_Visited]):
     @recursive_repr()

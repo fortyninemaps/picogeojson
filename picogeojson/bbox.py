@@ -1,69 +1,158 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from fractions import Fraction
 from itertools import chain, zip_longest
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
-from ._typing import (CRS, Coordinates, LineCoordinates, MultiPolygonCoordinates,
-                      PolygonCoordinates, Position)
+from ._typing import CRS, Coordinates, LineCoordinates, PolygonCoordinates, Position
 from .crs import _supports_antimeridian_cutting
-from .polygon_clipping import (crosses_seam, _longitude_winding, frame_latitudes,
-                               longitude_coverage, prepare_polygon)
+from .longitude import crosses_seam, longitude_coverage
+from .polygon_clipping import prepare_polygon
 from .types import Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection
 
-def _coordinate_bbox(geometry_type: str, coordinates: Coordinates, *,
-                     polar: bool = False) -> list[float] | None:
-    positions: Iterable[Position]
-    if geometry_type == "Point":
-        positions = (cast(Position, coordinates),)
-    elif geometry_type in ("LineString", "MultiPoint"):
-        positions = cast(LineCoordinates, coordinates)
-    elif geometry_type in ("Polygon", "MultiLineString"):
-        positions = chain.from_iterable(cast(PolygonCoordinates, coordinates))
-    elif geometry_type == "MultiPolygon":
-        polygons = cast(MultiPolygonCoordinates, coordinates)
-        if polar:
-            return _combine_bboxes(_coordinate_bbox("Polygon", part, polar=True) for part in polygons)
-        positions = chain.from_iterable(chain.from_iterable(polygons))
-    else:
-        raise TypeError("type '{}' is not a geometry with a bbox".format(geometry_type))
-    box = coordstring_bbox(positions)
-    if polar and box is not None and geometry_type == "Polygon":
-        return _geographic_polygon_bbox(cast(PolygonCoordinates, coordinates), box)
+
+class CoordinateSet(NamedTuple):
+    kind: str
+    coordinates: Coordinates
+    geographic: bool
+
+    def boxes(self, uncut: bool) -> Iterator[list[float]]:
+        """Keep each connected path's entire longitude interval available."""
+        if self.kind == "Point":
+            p = cast(Position, self.coordinates)
+            yield [*p, *p]
+        elif self.kind.startswith("Multi"):
+            for part in self.coordinates:
+                yield from CoordinateSet(self.kind[5:], cast(Coordinates, part), self.geographic).boxes(uncut)
+        elif self.kind == "LineString":
+            box = coordstring_bbox(cast(LineCoordinates, self.coordinates))
+            if box:
+                yield box
+        elif self.kind == "Polygon":
+            rings = cast(PolygonCoordinates, self.coordinates)
+            box = coordstring_bbox(chain.from_iterable(rings))
+            if box:
+                yield _geographic_polygon_bbox(rings, box) if uncut and self.geographic else box
+        else:
+            raise TypeError(f"type '{self.kind}' is not a geometry with a bbox")
+
+
+def coordinate_sets(source: GeoJSONValue | Mapping[str, Any], crs: CRS | None = None,
+                    output: Mapping[str, Any] | None = None) -> Iterator[CoordinateSet]:
+    """Read coordinates from the output, retaining the source CRS even if omitted."""
+    if isinstance(source, Mapping):
+        kind = source["type"]
+        crs = source.get("crs", crs)
+        if kind == "Feature":
+            if source["geometry"] is not None:
+                yield from coordinate_sets(source["geometry"], crs)
+        elif kind in ("GeometryCollection", "FeatureCollection"):
+            for member in source["geometries" if kind == "GeometryCollection" else "features"]:
+                yield from coordinate_sets(member, crs)
+        else:
+            yield CoordinateSet(kind, source["coordinates"], _supports_antimeridian_cutting(crs))
+        return
+
+    crs = source.crs if source.crs is not None else crs
+    if isinstance(source, Feature):
+        if source.geometry is not None:
+            yield from coordinate_sets(source.geometry, crs, output["geometry"] if output else None)
+    elif isinstance(source, (FeatureCollection, GeometryCollection)):
+        members: Sequence[GeoJSONValue]
+        if isinstance(source, FeatureCollection):
+            members, key = source.features, "features"
+        else:
+            members, key = source.geometries, "geometries"
+        for index, obj in enumerate(members):
+            yield from coordinate_sets(obj, crs, output[key][index] if output else None)
+    elif output is None:
+        yield CoordinateSet(type(source).__name__, source.coordinates, _supports_antimeridian_cutting(crs))
+    elif output["type"] != "GeometryCollection":
+        # A collapsed polygon becomes an empty GeometryCollection.
+        yield CoordinateSet(output["type"], output["coordinates"], _supports_antimeridian_cutting(crs))
+
+
+def bounds(groups: Iterable[CoordinateSet], *, uncut: bool = True) -> list[float] | None:
+    """Combine all component intervals before choosing a gap at the date line."""
+    geographic = True
+    boxes = []
+    for group in groups:
+        geographic &= group.geographic
+        boxes.extend(group.boxes(uncut))
+    if not boxes:
+        return None
+    if len(boxes) == 1:
+        return boxes[0]
+    box = coordstring_bbox(corner for b in boxes for corner in (b[:len(b)//2], b[len(b)//2:]))
+    if box is None or not geographic:
+        return box
+    ndim = len(box) // 2
+    west, east = box[0], box[ndim]
+    # Preserve the explicit seam edges of cut geometry and full-width caps.
+    if (west < -180 or east > 180 or (west == -180 and east == 180)
+            or not crosses_seam(west, east)):
+        return box
+    # RFC 7946 §5.2. Exclude the largest unoccupied gap on the circle.
+    # Prefer the ordinary west-to-east interval in a tie. A connected
+    # line or polygon can cover a gap between its own vertices.
+    gap = 360 + Fraction(west) - Fraction(east)
+    right = west
+    for left, end in sorted((b[0], b[len(b)//2]) for b in boxes):
+        if left > right:
+            width = Fraction(left) - Fraction(right)
+            if width > gap:
+                gap = width
+                box[0], box[ndim] = left, right
+        right = max(right, end)
     return box
+
+
+def geom_bbox(geom: Geometry) -> list[float] | None:
+    return bounds(coordinate_sets(geom))
+
+
+def feature_bbox(feature: Feature) -> list[float] | None:
+    return bounds(coordinate_sets(feature))
+
+
+def geometry_collection_bbox(coll: GeometryCollection) -> list[float] | None:
+    return bounds(coordinate_sets(coll))
+
+
+def feature_collection_bbox(coll: FeatureCollection) -> list[float] | None:
+    return bounds(coordinate_sets(coll))
+
+
+def geojson_bbox(data: Mapping[str, Any]) -> list[float] | None:
+    """Return the bounds of the coordinates in a serialised GeoJSON object."""
+    return bounds(coordinate_sets(data), uncut=False)
 
 
 def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> list[float]:
     ndim = len(box) // 2
     if not crosses_seam(box[0], box[ndim]):
         return box
-    pole, covers_all = longitude_coverage(polygon[0])
-    if not covers_all:
+    coverage = longitude_coverage(polygon[0])
+    if not coverage.full:
         return box
     box[0], box[ndim] = min(box[0], -180), max(box[ndim], 180)
-    if pole == 1:
+    if coverage.winding == 1:
         box[ndim + 1] = max(box[ndim + 1], 90)
-    elif pole == -1:
+    elif coverage.winding == -1:
         box[1] = min(box[1], -90)
     if len(polygon) == 1:
         return box
-    frame = frame_latitudes(polygon[0])
-    if frame is None and pole not in (-1, 1):
+    south, north = coverage.limits
+    if south is None and north is None:
         return box
-
-    south = frame[0] if frame else (-90 if pole == -1 else None)
-    north = frame[1] if frame else (90 if pole == 1 else None)
     for hole in polygon[1:]:
-        hole_frame = frame_latitudes(hole)
-        if hole_frame:
-            if hole_frame[1] == north:
-                box[ndim + 1] = hole_frame[0]
-            if hole_frame[0] == south:
-                box[1] = hole_frame[1]
-            continue
-        winding = _longitude_winding(hole)
-        if winding == -1:
-            box[ndim + 1] = max(point[1] for point in hole)
-        elif winding == 1:
-            box[1] = min(point[1] for point in hole)
+        winding = longitude_coverage(hole).winding
+        # An uncut wide planar hole may look like a polar ring. It can
+        # remove a pole only if that pole belongs to the exterior.
+        if winding:
+            if winding == -1 and north == 90:
+                box[ndim + 1] = max(point[1] for point in hole)
+            elif winding == 1 and south == -90:
+                box[1] = min(point[1] for point in hole)
         elif any(a[1] in (south, north) and a[1] == b[1] and a[0] != b[0]
                  for a, b in zip(hole, hole[1:])):
             # Holes with boundary intervals on a limiting parallel can remove
@@ -77,81 +166,6 @@ def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> l
                 break
     return box
 
-
-def geom_bbox(geom: Geometry) -> list[float] | None:
-    return _geom_bbox(geom, None)
-
-def _geom_bbox(geom: Geometry, inherited_crs: CRS | None) -> list[float] | None:
-    geometry_type = type(geom).__name__
-    if isinstance(geom, GeometryCollection):
-        crs = geom.crs if geom.crs is not None else inherited_crs
-        return _combine_bboxes(_geom_bbox(member, crs) for member in geom.geometries)
-    if not hasattr(geom, "coordinates"):
-        raise TypeError("type '{}' is not a geometry with a bbox".format(geometry_type))
-    crs = geom.crs if geom.crs is not None else inherited_crs
-    return _coordinate_bbox(geometry_type, geom.coordinates,
-                            polar=_supports_antimeridian_cutting(crs))
-
-def feature_bbox(feature: Feature) -> list[float] | None:
-    return _feature_bbox(feature, None)
-
-def _feature_bbox(feature: Feature, inherited_crs: CRS | None) -> list[float] | None:
-    geometry = feature.geometry
-    crs = feature.crs if feature.crs is not None else inherited_crs
-    return _geom_bbox(geometry, crs) if geometry is not None else None
-
-def geometry_collection_bbox(coll: GeometryCollection) -> list[float] | None:
-    return _geom_bbox(coll, None)
-
-def feature_collection_bbox(coll: FeatureCollection) -> list[float] | None:
-    return _combine_bboxes(_feature_bbox(feature, coll.crs) for feature in coll.features)
-
-def geojson_bbox(data: Mapping[str, Any]) -> list[float] | None:
-    """ Return the bounds of the coordinates in a serialised GeoJSON object. """
-    geometry_type = data["type"]
-    if geometry_type == "Feature":
-        geometry = data["geometry"]
-        return geojson_bbox(geometry) if geometry is not None else None
-    if geometry_type == "FeatureCollection":
-        return _combine_bboxes(map(geojson_bbox, data["features"]))
-    if geometry_type == "GeometryCollection":
-        return _combine_bboxes(map(geojson_bbox, data["geometries"]))
-    return _coordinate_bbox(geometry_type, data["coordinates"])
-
-def _uncut_geojson_bbox(data: Mapping[str, Any], source: GeoJSONValue,
-                        crs: CRS | None) -> list[float] | None:
-    # Use the output coordinates (which may have been rounded) and the
-    # source's effective CRS, even if CRS declarations are omitted.
-    if isinstance(source, Feature):
-        geometry = source.geometry
-        if geometry is None:
-            return None
-        return _uncut_geojson_bbox(data["geometry"], geometry,
-                                  geometry.crs if geometry.crs is not None else crs)
-    if isinstance(source, (GeometryCollection, FeatureCollection)):
-        members: Sequence[GeoJSONValue]
-        if isinstance(source, GeometryCollection):
-            members, outputs = source.geometries, data["geometries"]
-        else:
-            members, outputs = source.features, data["features"]
-        return _combine_bboxes(_uncut_geojson_bbox(output, member,
-                              member.crs if member.crs is not None else crs)
-                               for output, member in zip(outputs, members))
-    geometry_type = data["type"]
-    if geometry_type == "GeometryCollection":
-        # A polygon whose rings collapsed during precision rounding.
-        return None
-    return _coordinate_bbox(geometry_type, data["coordinates"],
-                            polar=_supports_antimeridian_cutting(crs))
-
-def _combine_bboxes(boxes: Iterable[list[float] | None]) -> list[float] | None:
-    def corners() -> Iterator[Position]:
-        for box in boxes:
-            if box is not None:
-                ndim = len(box) // 2
-                yield box[:ndim]
-                yield box[ndim:]
-    return coordstring_bbox(corners())
 
 def coordstring_bbox(coordinates: Iterable[Position]) -> list[float] | None:
     """ Return lower bounds followed by upper bounds, in coordinate axis order.

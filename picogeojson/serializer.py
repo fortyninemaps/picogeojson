@@ -1,20 +1,21 @@
 from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
-from math import gcd
 from os import PathLike
 from typing import Any, SupportsRound, TypeAlias, TypeVar, cast, overload
 
 import orjson
 
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
-                      PolygonCoordinates, Position, Writable, WritablePath)
+                      PolygonCoordinates, Writable, WritablePath)
 from .antimeridian import antimeridian_cut, _cut_multipolygon, _split_line
-from .bbox import _uncut_geojson_bbox, geojson_bbox
+from .bbox import bounds, coordinate_sets
+from .clipping_precision import short_output_edges
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
-from .polygon_clipping import crosses_seam, _longitude_winding, _output_number_converter, _signed_area_twice
+from .longitude import LongitudeFrame, longitude_coverage
+from .orientation import signed_area_twice
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
                     Geometry, GeometryCollection, LineString, MultiLineString,
                     MultiPolygon, Polygon, _planar_polygon_rings)
@@ -38,9 +39,12 @@ serializer_args = """
         None (default) cuts geometries spanning the dateline if they use CRS84
         or the implicit GeoJSON default. True also raises ValueError for
         unsupported CRSs. False disables cutting. A split can change the
-        geometry type. Cutting encodes polar caps and multi-turn strips in
-        their coordinates. A cut that cannot preserve distinct boundaries
-        at the output precision raises ValueError.
+        geometry type. Lines and rings follow the shorter longitude step.
+        Exactly 180 degrees retains the supplied direction. Add intermediate
+        vertices to specify a longer route. Full-width bands with both seam
+        sides and a continuous parallel are literal. Winding exteriors keep
+        the filled area on their left. Cutting encodes polar caps in their
+        coordinates and raises ValueError for unrepresentable boundaries.
 
     write_bbox
         Attempt to write a `bbox` member (default True).
@@ -151,15 +155,10 @@ class Serializer:
         if self.prepare_coords is not identity and geometry_type in ("Polygon", "MultiPolygon"):
             polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"
                         else (cast(PolygonCoordinates, coordinates),))
-            polar = self.antimeridian_cutting is False and _supports_antimeridian_cutting(crs)
-            polygon_parts = [
-                [shell, *(hole for hole in holes if _has_rounded_area(hole, polar))]
-                for shell, *holes in polygons
-                if _has_rounded_area(shell, polar)
-            ]
-            if cut and self._precision is not None:
-                polygon_parts = [[_short_rounded_edges(ring, self._precision) for ring in part]
-                                 for part in polygon_parts]
+            polar = not cut and _supports_antimeridian_cutting(crs)
+            polygon_parts = [part for polygon in polygons
+                             if (part := rounded_polygon(polygon, polar=polar,
+                                                         digits=self._precision if cut else None))]
             if not polygon_parts:
                 return self._geometry_collection_asdict(GeometryCollection([], geom.crs),
                                                         root, inherited_crs)
@@ -175,7 +174,8 @@ class Serializer:
         return d
 
     def _prepare_line_parts(self, coordinates: LineCoordinates) -> list[LineCoordinates]:
-        parts = [cast(LineCoordinates, self.prepare_coords(part)) for part in _split_line(coordinates)]
+        parts = [short_output_edges(cast(LineCoordinates, self.prepare_coords(part)), self._precision)
+                 for part in _split_line(coordinates)]
         if len(parts) == 1 or self.prepare_coords is identity:
             return parts
 
@@ -187,8 +187,7 @@ class Serializer:
     def _add_bbox(self, data: dict[str, Any], root: bool, source: GeoJSONValue,
                   crs: CRS | None) -> None:
         if root and self.write_bbox:
-            bb = (_uncut_geojson_bbox(data, source, crs) if self.antimeridian_cutting is False
-                  else geojson_bbox(data))
+            bb = bounds(coordinate_sets(source, crs, data), uncut=self.antimeridian_cutting is False)
             if bb is not None:
                 data["bbox"] = bb
 
@@ -305,35 +304,39 @@ def tofile(geom: GeoJSONValue, f: _Destination, *, antimeridian_cutting: bool | 
             fobj.write(data)
 
 
-def _has_rounded_area(ring: LineCoordinates, polar: bool) -> bool:
-    # Use exact decimal values so rounding onto a sloped line gives zero area.
-    xy = [tuple(Fraction(value if isinstance(value, int) else str(value))
-                for value in point[:2]) for point in ring]
-    return _signed_area_twice(xy) != 0 or (polar and _longitude_winding(ring) in (-1, 1))
-
-
-def _short_rounded_edges(ring: LineCoordinates, digits: int) -> LineCoordinates:
-    """Keep a rounded edge from switching hemispheres on the next read."""
-    result: list[Position] | None = None
-    for i, (a, b) in enumerate(zip(ring, ring[1:])):
-        if -180 <= a[0] <= 180 and -180 <= b[0] <= 180 and crosses_seam(a[0], b[0]):
-            if result is None:
-                result = list(ring[:i + 1])
-            start = tuple(Fraction(str(v)) for v in a)
-            delta = tuple(Fraction(str(v)) - u for u, v in zip(start, b))
-            scale = Fraction(10) ** digits
-            # The lattice points on a segment divide it into gcd(dx, dy)
-            # equal steps. An off-line knot could close a narrow strip.
-            steps = gcd(int(delta[0] * scale), int(delta[1] * scale))
-            if steps < 2:
-                raise ValueError("rounded polygon edge cannot be subdivided at the requested precision")
-            as_number = _output_number_converter((ring,))
-            for step in sorted({steps // 2, (steps + 1) // 2}):
-                point = [as_number(round(v + d * step / steps, digits)) for v, d in zip(start, delta)]
-                result.append(point)
-        if result is not None:
-            result.append(b)
-    return ring if result is None else result
+def rounded_polygon(polygon: PolygonCoordinates, *, polar: bool,
+                    digits: int | None) -> list[LineCoordinates]:
+    """Drop collapsed rings and restore orientation on the rounded grid."""
+    result: list[LineCoordinates] = []
+    filled_area = Fraction(0)
+    winding = False
+    for i, ring in enumerate(polygon):
+        if polar and longitude_coverage(ring).winding in (-1, 1):
+            # A winding ring may be a straight parallel. Its direction
+            # selects the pole, so its planar area is not meaningful.
+            winding = True
+        else:
+            xy = [tuple(Fraction(str(v)) for v in p[:2]) for p in ring]
+            area = signed_area_twice(xy)
+            if not area:
+                if i == 0:
+                    return []
+                continue
+            if (area < 0) != bool(i):
+                ring = ring[::-1]
+                area = -area
+            filled_area += area
+        result.append(ring)
+    if not winding and filled_area < 0:
+        raise ValueError("rounded holes exceed the area of their shell")
+    if not winding and not filled_area:
+        return []
+    if digits is not None:
+        # Rounding can turn a sloped half turn into a frame parallel.
+        frame = LongitudeFrame.from_ring(result[0])
+        return [short_output_edges(ring, digits, frame=i == 0 and frame is not None)
+                for i, ring in enumerate(result)]
+    return result
 
 
 @overload

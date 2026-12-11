@@ -39,7 +39,8 @@ All of the serialization functions accept the following options:
 **`antimeridian_cutting`**: *bool | None*. The default (`None`) cuts geometries
 at the 180th meridian if they use a supported CRS (e.g. CRS84). `True` also
 raises `ValueError` for unsupported CRSs. `False` disables cutting for all
-geometries.
+geometries. See [Longitude paths and polar regions](#longitude-paths-and-polar-regions)
+for how the writer interprets long edges.
 
 **`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
 
@@ -50,9 +51,60 @@ geometetries with an explicit CRS that isn't known to be compatible with
 
 **`precision`**: *int*: Restrict the number of decimal digits in the written
 coordinates (5 results in precision of 1 meter or better for longitude-latitude
-coordinates). Polygon parts and holes whose rings have zero area after rounding
-are dropped. If all parts collapse, the result is an empty GeometryCollection
-without a `bbox`.
+coordinates). The writer restores ring orientation after rounding and drops
+collapsed holes and polygon parts, including parts wholly consumed by holes.
+If all parts collapse, the result is an empty GeometryCollection without a
+`bbox`. Choose enough digits to retain narrow features.
+
+### Longitude paths and polar regions
+
+When cutting geographic coordinates, picogeojson takes the **shorter longitude
+path** between consecutive positions. A difference greater than 180° crosses
+the date line. At exactly 180° the edge follows the direction given by the
+coordinates. Edges are straight in longitude and latitude, with linear
+interpolation of height where both endpoints supply one.
+
+For example, these two lines have the same endpoints and take different routes.
+
+```python
+across_date_line = picogeojson.LineString([(170, 10), (-170, 10)])
+through_greenwich = picogeojson.LineString([(170, 10), (0, 10), (-170, 10)])
+
+picogeojson.todict(across_date_line)["type"]   # "MultiLineString"
+picogeojson.todict(through_greenwich)["type"]  # "LineString"
+```
+
+Use intermediate vertices on **each** long edge of a wide polygon to specify
+its route. Alternatively, `antimeridian_cutting=False` keeps the supplied
+edges for that write. A subsequent reader may still interpret a long edge
+differently. This convention is how picogeojson infers a crossing when applying
+[RFC 7946 §3.1.9](https://www.rfc-editor.org/rfc/rfc7946.html#section-3.1.9).
+
+A full-width band is explicit when it has vertical sides on both −180° and
++180° and at least one shore following a parallel all the way across. The
+other shore may vary in latitude. The writer subdivides long horizontal
+edges so the band survives a round trip. Add intermediate vertices to
+disambiguate a sloping edge spanning more than 180°.
+
+For a ring making one complete turn in longitude, the filled region lies on
+the left. An eastward exterior encloses the North Pole and a westward exterior
+encloses the South Pole. **Reversing such a ring selects the complementary
+region.** A hole winding in the opposite direction removes the pole. Cutting
+adds the necessary seam and pole vertices so the coordinates identify the
+region even with `write_bbox=False`. A strip can make several turns on its
+outward and return paths as long as the net winding is zero.
+
+Geographic bounds account for enclosed poles even when cutting is disabled.
+Separate features near the date line can have a western longitude greater
+than the eastern longitude, as in [RFC 7946 §5.2](https://www.rfc-editor.org/rfc/rfc7946.html#section-5.2).
+Bounds retain the full longitude interval when both seam edges are explicit.
+
+The writer may insert a collinear vertex if converting to floating point or
+rounding would send an edge around the other side of the globe. If the
+requested decimal grid has no such vertex, the writer raises `ValueError`.
+Use more digits or add intermediate positions before serialization.
+
+### Reading and transforming data
 
 When reading GeoJSON, *picogeojson* returns a *Map* object, which is a container
 for GeoJSON. Useful methods on *Map* objects include:

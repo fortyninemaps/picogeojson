@@ -20,6 +20,7 @@ from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatib
                         InvalidCoordTests, ValidatorTests)
 from geojson_tests import GeoJSONTests
 from clipping_height_tests import ClippingHeightTests, SeamEventPlacementTests
+from polar_regression_tests import PolarRegressionTests
 from orientation_tests import DecimalHalfTurnTests, NearlyCollinearRingTests, SeamRoundingTests
 
 TESTDATA = "tests/"
