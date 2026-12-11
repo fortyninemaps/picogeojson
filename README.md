@@ -77,10 +77,6 @@ picogeojson.todict(across_date_line)["type"]   # "MultiLineString"
 picogeojson.todict(through_greenwich)["type"]  # "LineString"
 ```
 
-Full-width bands with vertical sides at both −180° and +180° and at least one
-continuous horizontal boundary retain their full longitude extent. Use
-intermediate vertices to disambiguate sloping edges spanning more than 180°.
-
 Use intermediate vertices on **each** long edge of a wide polygon to specify its
 route. Alternatively, `antimeridian_cutting=False` keeps the supplied edges for
 that write. A subsequent reader may still interpret a long edge differently.
@@ -94,6 +90,23 @@ region.** A hole winding in the opposite direction removes the pole. Cutting
 adds the necessary seam and pole vertices so the coordinates identify the
 region even with `write_bbox=False`. A strip can make several turns on its
 outward and return paths as long as the net winding is zero.
+
+The longitudes −180° and +180° represent the same meridian. A direct step
+between them contributes **zero** longitude change. In the first ring below,
+only the northern edge goes through Greenwich. It travels westward, so the
+polygon encloses the South Pole. Adding a vertex at Greenwich on the southern
+edge makes a band from 0° to 10° north instead.
+
+```python
+cap = [(-180, 0), (180, 0), (180, 10), (0, 10), (-180, 10), (-180, 0)]
+band = [(-180, 0), (0, 0), (180, 0), (180, 10), (0, 10), (-180, 10), (-180, 0)]
+
+picogeojson.todict(picogeojson.Polygon([cap]))["bbox"]   # [-180, -90, 180, 10]
+picogeojson.todict(picogeojson.Polygon([band]))["bbox"]  # [-180, 0, 180, 10]
+```
+
+Omitting both intermediate vertices leaves a ring that retraces the same
+meridian and bounds no surface. Cutting that degenerate ring raises `ValueError`.
 
 Geographic bounds account for enclosed poles even when cutting is disabled.
 Separate features near the date line can have a western longitude greater

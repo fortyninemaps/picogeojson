@@ -7,6 +7,12 @@ import picogeojson as pico
 import picogeojson.bbox as bbox
 
 
+def explicit_band(south, north):
+    """Trace both parallels explicitly, with no edge longer than 120°."""
+    return [(-180, south), (-60, south), (60, south), (180, south),
+            (180, north), (60, north), (-60, north), (-180, north)]
+
+
 def signed_area(ring):
     return sum(x * v - y * u for (x, y), (u, v) in pairwise(ring)) / 2
 
@@ -112,16 +118,80 @@ class PolarRegressionTests(unittest.TestCase):
         result = pico.todict(pico.Polygon([shell, hole]), antimeridian_cutting=False)
         self.assertEqual(result["bbox"], [-180, 0, 180, 60])
 
-    def test_full_width_band_does_not_silently_add_the_southern_hemisphere(self):
-        ring = [(-180, 0), (180, 0), (180, 10), (60, 10),
-                (0, 10.01), (-60, 10), (-180, 10), (-180, 0)]
+    def test_one_subdivided_parallel_selects_a_pole(self):
+        # A direct step between the seam aliases contributes zero longitude.
+        # The other parallel makes a complete turn in its supplied direction.
+        south = [(-180, 0), (180, 0), (180, 10), (0, 10), (-180, 10)]
+        north = [(-180, 0), (0, 0), (180, 0), (180, 10), (-180, 10)]
+        for ring, bounds in ((south, [-180, -90, 180, 10]), (north, [-180, 0, 180, 90])):
+            for start in range(len(ring)):
+                vertices = ring[start:] + ring[:start]
+                with self.subTest(bounds=bounds, start=start):
+                    source = pico.Polygon([vertices])
+                    self.assertEqual(bbox.geom_bbox(source), bounds)
+                    for cut in (None, True, False):
+                        self.assertEqual(pico.todict(source, antimeridian_cutting=cut)["bbox"], bounds)
+                    result = pico.antimeridian.antimeridian_cut(source)
+                    self.assertEqual(signed_area(result.coordinates[0]), 360 * (bounds[3] - bounds[1]))
+                    self.assertEqual(pico.antimeridian.antimeridian_cut(result), result)
+                    for precision in (None, 2):
+                        wire = pico.tostring(source, precision=precision, write_bbox=False)
+                        reread = pico.fromstring(wire).raw
+                        self.assertEqual(bbox.geom_bbox(reread), bounds)
+                        self.assertEqual(pico.tostring(reread, precision=precision, write_bbox=False), wire)
+
+    def test_reversing_a_one_turn_ring_selects_the_complement(self):
+        ring = [(-180, 0), (180, 0), (180, 10), (0, 10), (-180, 10)]
+        for vertices, bounds in ((ring, [-180, -90, 180, 10]), (ring[::-1], [-180, 10, 180, 90])):
+            data = {"type": "Polygon", "coordinates": [vertices + vertices[:1]],
+                    "bbox": [-180, 0, 180, 10]}
+            result = pico.todict(pico.fromdict(data).raw)
+            self.assertEqual(result["bbox"], bounds)
+            self.assertEqual(signed_area(result["coordinates"][0]), 360 * (bounds[3] - bounds[1]))
+
+    def test_one_turn_edges_apply_to_shells_and_holes(self):
+        south = [(-180, 0), (180, 0), (180, 10), (0, 10), (-180, 10)]
+        north = [(-180, 0), (0, 0), (180, 0), (180, 10), (-180, 10)]
+        crossing = [(175, 3), (175, 7), (-175, 7), (-175, 3)]
+        for ring, bounds in ((south, [-180, -90, 180, 10]), (north, [-180, 0, 180, 90])):
+            # As a hole, the same directed boundary removes the opposite cap.
+            for rings in ([ring, crossing], [explicit_band(-90, 90), ring, crossing]):
+                with self.subTest(bounds=bounds, rings=rings):
+                    source = pico.MultiPolygon([rings])
+                    self.assertEqual(bbox.geom_bbox(source), bounds)
+                    wire = pico.tostring(source)
+                    data = json.loads(wire)
+                    self.assertEqual(data["bbox"], bounds)
+                    (boundary,), = data["coordinates"]
+                    self.assertEqual(signed_area(boundary), 360 * (bounds[3] - bounds[1]) - 40)
+                    self.assertEqual(pico.tostring(pico.fromstring(wire).raw), wire)
+
+    def test_irregular_band_needs_intermediate_positions_on_both_edges(self):
+        upper = [(180, 10), (60, 10), (0, 10.01), (-60, 10), (-180, 10)]
+        cap = pico.Polygon([[(-180, 0), (180, 0), *upper]])
+        self.assertEqual(pico.todict(cap)["bbox"], [-180, -90, 180, 10.01])
+        ring = [(-180, 0), (0, 0), (180, 0), *upper, (-180, 0)]
         result = pico.todict(pico.Polygon([ring]))
         self.assertEqual(result["bbox"], [-180, 0, 180, 10.01])
         self.assertAlmostEqual(signed_area(result["coordinates"][0]), signed_area(ring))
 
+    def test_band_hole_sharing_a_flat_cap_rim(self):
+        for pole, bounds in ((-1, [-180, -90, 180, 5]), (1, [-180, 15, 180, 90])):
+            cap = [(0, 10), (120 * pole, 10), (-120 * pole, 10)]
+            hole = explicit_band(10, 10 + 5 * pole)
+            with self.subTest(pole=pole):
+                source = pico.Polygon([cap, hole])
+                self.assertEqual(bbox.geom_bbox(source), bounds)
+                wire = pico.tostring(source)
+                data = json.loads(wire)
+                self.assertEqual(data["bbox"], bounds)
+                boundary, = data["coordinates"]
+                self.assertEqual(signed_area(boundary), 360 * (bounds[3] - bounds[1]))
+                self.assertEqual(pico.tostring(pico.fromstring(wire).raw), wire)
+
     def test_a_frame_cannot_silently_lose_all_area_on_float_conversion(self):
         south, north = Decimal("89.9999999999999999"), 90
-        ring = [(-180, south), (180, south), (180, north), (-180, north)]
+        ring = explicit_band(south, north)
         with self.assertRaisesRegex(ValueError, "floating-point precision"):
             pico.tostring(pico.Polygon([ring]))
 
@@ -140,15 +210,18 @@ class PolarRegressionTests(unittest.TestCase):
             second = pico.tostring(pico.fromstring(first).raw, write_bbox=False, precision=digits)
             self.assertEqual(json.loads(first), json.loads(second))
 
-    def test_full_width_band_requires_an_unambiguous_sloping_shore(self):
+    def test_sloping_edge_takes_the_shorter_path(self):
         ring = [(-180, 0), (180, 0), (180, 20), (-120, 10), (-180, 10)]
-        with self.assertRaisesRegex(ValueError, "intermediate longitudes"):
-            pico.todict(pico.Polygon([ring]))
-        refined = [*ring[:3], (30, 15), *ring[3:]]
-        self.assertEqual(pico.todict(pico.Polygon([refined]))["bbox"], [-180, 0, 180, 20])
+        triangle = pico.todict(pico.Polygon([ring]))
+        self.assertEqual(triangle["bbox"], [-180, 10, -120, 20])
+        self.assertEqual(signed_area(triangle["coordinates"][0]), 300)
+        cap = [*ring[:3], (30, 15), *ring[3:]]
+        self.assertEqual(pico.todict(pico.Polygon([cap]))["bbox"], [-180, -90, 180, 20])
+        band = [cap[0], (0, 0), *cap[1:]]
+        self.assertEqual(pico.todict(pico.Polygon([band]))["bbox"], [-180, 0, 180, 20])
 
     def test_both_shores_and_ring_rotations_with_a_crossing_hole(self):
-        lower = [(-180, 0), (180, 0)]
+        lower = [(-180, 0), (0, 0), (180, 0)]
         for upper in ([(180, 10), (60, 10), (0, 10.01), (-60, 10), (-180, 10)],
                       [(180, 10), (40, 10), (40, 11), (-40, 11), (-40, 10), (-180, 10)]):
             for sign in (1, -1):
@@ -185,9 +258,16 @@ class PolarRegressionTests(unittest.TestCase):
         geometry = pico.MultiPolygon([[cap], [local]])
         wire = pico.tostring(geometry, write_bbox=False)
         first, second = json.loads(wire)["coordinates"]
-        self.assertIn([60, 80, 10], first[0])
+        self.assertIn([0, 80, 0], first[0])
+        self.assertIn([180, 80, 30], first[0])
+        self.assertIn([-180, 80, 30], first[0])
         self.assertEqual(second[0][0], [0, 0])
         self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
+
+    def test_uncut_polygon_away_from_the_antimeridian_keeps_decimal_precision(self):
+        north = Decimal("1.00000000000000001")
+        polygon = pico.Polygon([[(-1, 1), (1, 1), (1, north), (-1, north)]])
+        self.assertEqual(pico.todict(polygon)["coordinates"], polygon.coordinates)
 
     def test_thin_decimal_frames_are_checked_without_subdivision(self):
         south, north = Decimal("10.0000000000000001"), Decimal("10.0000000000000002")
@@ -199,8 +279,8 @@ class PolarRegressionTests(unittest.TestCase):
 
     def test_decimal_gap_between_two_wide_bands_must_survive_conversion(self):
         near = Decimal("10.0000000000000001")
-        lower = [(-180, 0), (180, 0), (180, 10), (-180, 10)]
-        upper = [(-180, near), (180, near), (180, 20), (-180, 20)]
+        lower = explicit_band(0, 10)
+        upper = explicit_band(near, 20)
         for ring in (lower, upper):
             self.assertEqual(pico.todict(pico.Polygon([ring]))["type"], "Polygon")
         with self.assertRaisesRegex(ValueError, "floating-point precision"):
@@ -232,7 +312,7 @@ class PolarRegressionTests(unittest.TestCase):
             pico.tostring(line, precision=2)
 
     def test_uncut_band_cannot_lose_either_side_to_a_wide_hole(self):
-        shell = [(-180, 0), (180, 0), (180, 60), (-180, 60)]
+        shell = explicit_band(0, 60)
         hole = [(0, 10), (-120, 20), (120, 20)]
         for ring in (hole, hole[::-1]):
             poly = pico.MultiPolygon([[shell, ring]])

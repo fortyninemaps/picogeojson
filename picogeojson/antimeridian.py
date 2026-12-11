@@ -99,8 +99,8 @@ def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     Touching the antimeridian may normalise seam longitudes without changing
     geometry type. Lines and rings follow the shorter longitude step, keeping
     the supplied direction for an exact half turn. Add intermediate vertices
-    to specify a longer route. A band with vertical sides at both -180 and
-    +180 and a complete parallel follows its literal span.
+    to specify a longer route. A direct step between -180 and +180 has
+    zero longitude span, including on a polygon boundary.
     Each shore of a strip can make any number of turns. A ring winding
     once around a pole takes its enclosed side from its direction, with
     filled area on its left. Cutting encodes the cap with pole vertices.

@@ -14,16 +14,16 @@ from picogeojson.transformations import merge, burst
 import picogeojson.bbox as bbox
 from picogeojson.serializer import fixed_precision
 from picogeojson.geojson import GeoJSON
-from picogeojson.longitude import LongitudeFrame
 
 from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatibilityTests,
                         InvalidCoordTests, ValidatorTests)
 from geojson_tests import GeoJSONTests
 from clipping_height_tests import ClippingHeightTests, SeamEventPlacementTests
-from polar_regression_tests import PolarRegressionTests
+from polar_regression_tests import PolarRegressionTests, explicit_band
 from orientation_tests import DecimalHalfTurnTests, NearlyCollinearRingTests, SeamRoundingTests
 
 TESTDATA = "tests/"
+
 
 class DeserializerTests(unittest.TestCase):
 
@@ -1181,12 +1181,12 @@ class AntimerdianTests(unittest.TestCase):
         self.assertTrue(all(len(point) == 2 for point in ring if point[1] == 90))
 
     def test_world_frame_preserves_area_elevation_and_holes(self):
-        frame = [(-180, -90, 0), (180, -90, 36), (180, 90, 72), (-180, 90, 108)]
+        frame = [(-180, -90, 0), (-60, -90, 12), (60, -90, 24), (180, -90, 36),
+                 (180, 90, 72), (60, 90, 84), (-60, 90, 96), (-180, 90, 108)]
         hole = [(-10, -5), (-10, 5), (10, 5), (10, -5), (-10, -5)]
-        expected = [frame[0], (-60, -90, 12), (60, -90, 24), frame[1],
-                    frame[2], (60, 90, 84), (-60, 90, 96), frame[3], frame[0]]
+        expected = frame + frame[:1]
         for sense in (frame, frame[::-1]):
-            for start in range(4):
+            for start in range(len(frame)):
                 with self.subTest(sense=sense, start=start):
                     source = pico.Polygon([sense[start:] + sense[:start], hole])
                     cut = pico.antimeridian.antimeridian_cut(source)
@@ -1195,22 +1195,21 @@ class AntimerdianTests(unittest.TestCase):
                     self.assertEqual(pico.todict(source)["bbox"], [-180, -90, 0, 180, 90, 108])
                     wire = pico.tostring(source, write_bbox=False)
                     self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
-                    self.assertEqual(len(source.coordinates[0]), 5)
+                    self.assertEqual(len(source.coordinates[0]), len(expected))
 
     def test_world_frame_with_intermediate_vertices(self):
-        frame = [(0, -90), (180, -90), (180, 10), (180, 90), (170, 90, 1),
-                 (-180, 90), (-180, -90), (0, -90)]
-        ring = pico.todict(pico.Polygon([frame]))["coordinates"][0]
-        self.assertEqual(ring, [(0, -90), (60, -90), (180, -90), (180, 10),
-                                (180, 90), (170, 90, 1), (60, 90), (-60, 90),
-                                (-180, 90), (-180, -90), (-60, -90), (0, -90)])
-        # Every edge is at or below 180 degrees, including on the first save.
+        ring = [(0, -90), (180, -90), (180, 10), (180, 90), (170, 90, 1),
+                (0, 90), (-180, 90), (-180, -90), (0, -90)]
+        self.assertEqual(pico.todict(pico.Polygon([ring]))["coordinates"], [ring])
+        # Two literal half turns are sufficient to specify a full parallel.
         split = [(-180, -90), (0, -90), (180, -90), (180, 90), (0, 90), (-180, 90)]
-        result = pico.todict(pico.Polygon([split]))["coordinates"][0]
-        self.assertTrue(all(abs(a[0] - b[0]) < 180 for a, b in zip(result, result[1:])))
+        result = pico.todict(pico.Polygon([split]))
+        self.assertEqual(result["coordinates"], [split + split[:1]])
+        self.assertEqual(result["bbox"], [-180, -90, 180, 90])
 
     def test_world_frame_with_crossing_hole(self):
-        frame = [(-180, -90), (180, -90), (180, 0, 999), (180, 90), (-180, 90)]
+        frame = explicit_band(-90, 90)
+        frame.insert(4, (180, 0, 999))
         crossing = [(175, -5, 10), (175, 5, 30), (-175, 5, 50), (-175, -5, 70)]
         interior = [(-90, -2), (-90, 2), (90, 2), (90, -2), (-90, -2)]
         boundary = [(-180, -90), (-60, -90), (60, -90), (180, -90),
@@ -1231,7 +1230,7 @@ class AntimerdianTests(unittest.TestCase):
                 self.assertEqual(len(pico.todict(source, antimeridian_cutting=False)["coordinates"]), 3)
 
     def test_world_frame_with_concave_crossing_hole(self):
-        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        frame = explicit_band(-90, 90)
         hole = [(170, -10), (-165, -10), (-165, 10), (170, 10),
                 (170, 5), (-170, 5), (-170, -5), (170, -5)]
         source = pico.Polygon([frame, hole])
@@ -1244,7 +1243,7 @@ class AntimerdianTests(unittest.TestCase):
         self.assertEqual(pico.antimeridian.antimeridian_cut(cut), cut)
 
     def test_world_frame_holes_can_remove_either_pole(self):
-        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        frame = explicit_band(-90, 90)
         north = [(0, 75), (-120, 80), (120, 75)]
         south = [(0, -70), (120, -69), (-120, -69)]
         crossing = [(175, -5), (175, 5), (-175, 5), (-175, -5)]
@@ -1263,15 +1262,12 @@ class AntimerdianTests(unittest.TestCase):
             self.assertEqual(pico.todict(multi, antimeridian_cutting=cutting)["bbox"], [-180, -70, 180, 85])
 
     def test_full_width_band_and_literal_cap_hole(self):
-        def frame(south, north):
-            return [(-180, south), (180, south), (180, north), (-180, north)]
-
-        for shell, hole, bounds in ((frame(10, 60), None, [-180, 10, 180, 60]),
-                                    (frame(10, 60), frame(40, 60), [-180, 10, 180, 40]),
-                                    (frame(-90, 90), [(-180, 90), (-60, 90), (60, 90), (180, 90),
+        for shell, hole, bounds in ((explicit_band(10, 60), None, [-180, 10, 180, 60]),
+                                    (explicit_band(10, 60), explicit_band(40, 60), [-180, 10, 180, 40]),
+                                    (explicit_band(-90, 90), [(-180, 90), (-60, 90), (60, 90), (180, 90),
                                                       (180, 70), (70, 60), (-70, 65), (-180, 70)],
                                      [-180, -90, 180, 70]),
-                                    ([(0, 10), (120, 10), (-120, 10)], frame(30, 90),
+                                    ([(0, 10), (120, 10), (-120, 10)], explicit_band(30, 90),
                                      [-180, 10, 180, 30])):
             source = pico.Polygon([shell, hole] if hole else [shell])
             with self.subTest(bounds=bounds):
@@ -1282,7 +1278,7 @@ class AntimerdianTests(unittest.TestCase):
                 self.assertEqual(pico.tostring(pico.fromstring(wire).raw, write_bbox=False), wire)
 
     def test_world_frame_with_holes_crossing_the_seam_at_both_poles(self):
-        frame = [(-180, -90), (180, -90), (180, 90), (-180, 90)]
+        frame = explicit_band(-90, 90)
         top = [(175, 85), (175, 90), (-175, 90), (-175, 85)]
         bottom = [(170, -85), (-170, -85), (-170, -90), (170, -90)]
         source = pico.Polygon([frame, top, bottom])
@@ -1319,13 +1315,13 @@ class AntimerdianTests(unittest.TestCase):
                         encoded = pico.tostring(source, write_bbox=False)
                         self.assertEqual(pico.tostring(pico.fromstring(encoded).raw, write_bbox=False), encoded)
 
-    def test_world_frame_recognition_requires_one_perimeter_traversal(self):
+    def test_seam_aliases_alone_cannot_bound_a_surface(self):
         a, b, c, d = (-180, -90), (180, -90), (180, 90), (-180, 90)
-        for ring in ([a, b, c, d, a, b, c, d, a], [a, b, c, b, c, d, a], [a, b, d, c, a]):
+        for ring in ([a, b, c, d, a], [a, b, c, d, a, b, c, d, a],
+                     [a, b, c, b, c, d, a], [a, b, d, c, a]):
             with self.subTest(ring=ring):
-                self.assertIsNone(LongitudeFrame.from_ring(ring))
-        self.assertEqual(LongitudeFrame.from_ring([a, b, c, d, a]), LongitudeFrame(-90, 90))
-        self.assertEqual(LongitudeFrame.from_ring([a, b, c, (-160, 80), d, a]), LongitudeFrame(-90, None))
+                with self.assertRaisesRegex(ValueError, "degenerate ring"):
+                    pico.todict(pico.Polygon([ring]))
 
     def test_isolated_contact_at_the_antimeridian(self):
         shell = [(180, -90, 7), (-180, -90, 7), (-60, 0, 10), (60, 0, 16)]
@@ -1338,7 +1334,8 @@ class AntimerdianTests(unittest.TestCase):
             self.assertIn((-180, -90, 7), ring)
 
     def test_world_and_pole_contact_with_mixed_coordinate_types(self):
-        for ring in ([(Decimal(-180), -90.0), (180.0, -90), (180, 90), (-180.0, 90)],
+        for ring in ([(Decimal(-180), -90.0), (0, -90), (180.0, -90),
+                      (180, 90), (0, 90), (-180.0, 90)],
                      [(Decimal(0), -90.0), (120.0, 0), (-120, 0)]):
             source = pico.Polygon([ring])
             self.assertEqual(json.loads(pico.tostring(source))["bbox"], [-180, -90, 180, 90])
@@ -1348,8 +1345,7 @@ class AntimerdianTests(unittest.TestCase):
             near = Decimal("89.9999")
             source = pico.Polygon([[(0, 90), (120, near), (-120, 0)]])
             self.assertEqual(pico.todict(source)["bbox"], [-180, 0, 180, 90])
-            band = [(-180, -90), (180, -90), (180, near), (-180, near)]
-            self.assertEqual(pico.todict(pico.Polygon([band]))["bbox"], [-180, -90, 180, near])
+            self.assertEqual(pico.todict(pico.Polygon([explicit_band(-90, near)]))["bbox"], [-180, -90, 180, near])
         near = Decimal("89.99999999999999999999999999999")
         with self.assertRaisesRegex(ValueError, "rounds onto the seam or a pole"):
             pico.todict(pico.Polygon([[(0, 90), (120, near), (-120, 0)]]))
@@ -1365,7 +1361,7 @@ class AntimerdianTests(unittest.TestCase):
             self.assertIsNone(local.crs)
 
     def test_polar_cut_preserves_large_floating_point_elevations(self):
-        for ring in ([(-180, -90), (180, -90), (180, 90), (-180, 90)],
+        for ring in (explicit_band(-90, 90),
                      [(0, -90), (120, 0), (-120, 0)]):
             for height in (1e20, -1e20):
                 with self.subTest(ring=ring, height=height):

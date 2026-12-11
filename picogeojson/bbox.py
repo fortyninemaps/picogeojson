@@ -187,9 +187,7 @@ def _geographic_polygon_bbox(polygon: PolygonCoordinates, box: list[float]) -> l
         box[1] = min(box[1], -90)
     if len(polygon) == 1:
         return box
-    south, north = coverage.limits
-    if south is None and north is None:
-        return box
+    south, north = box[1], box[ndim + 1]
     for hole in polygon[1:]:
         winding = longitude_coverage(hole).winding
         # An uncut wide planar hole may look like a polar ring. It can

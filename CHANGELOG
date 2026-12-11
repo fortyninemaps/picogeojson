@@ -1,9 +1,12 @@
 Unreleased
 - Preserve valid input bounding boxes, including nested boxes and boxes
   crossing the date line. Recompute bounds when the output extent changes.
-- Cut polar caps, full-width bands and multi-turn strips, including holes
-  crossing the date line. Geographic bounds account for enclosed poles
-  and can wrap across the date line for separated components.
+- Cut polar caps and multi-turn strips, including holes crossing the date
+  line. All polygon edges follow the shorter longitude path. A direct step
+  between -180 and +180 has zero longitude span. Specify a full-width band
+  with intermediate vertices on both parallels.
+- Geographic bounds account for enclosed poles and can wrap across the
+  date line for separated components.
 - Preserve the longitude path when rounding a line or polygon and reject
   unrepresentable boundaries. Restore rounded ring orientation and discard
   parts entirely consumed by their rounded holes.

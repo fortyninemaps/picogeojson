@@ -46,18 +46,16 @@ def output_number_converter(source: PolygonCoordinates) -> Callable[[Fraction], 
     return as_number
 
 
-def short_output_edges(path: LineCoordinates, digits: int | None, *, frame: bool = False) -> LineCoordinates:
-    """Keep the intended route on reload, including newly flat frame edges."""
+def short_output_edges(path: LineCoordinates, digits: int | None) -> LineCoordinates:
+    """Keep the intended route when converting or rounding the coordinates."""
     # The splitter has already classified native, unrounded longitudes.
     if digits is None and all(type(p[0]) in (int, float) for p in path):
         return path
     result: list[Position] | None = None
     for i, (a, b) in enumerate(pairwise(path)):
         x, u = a[0], b[0]
-        half_turn = frame and a[1] == b[1] and abs(Fraction(x) - Fraction(u)) == 180
-        if half_turn or (-180 <= x <= 180 and -180 <= u <= 180
-                         and crosses_seam(float(x), float(u))
-                         and (digits is not None or not crosses_seam(x, u))):
+        if (-180 <= x <= 180 and -180 <= u <= 180 and crosses_seam(float(x), float(u))
+                and (digits is not None or not crosses_seam(x, u))):
             if result is None:
                 result = list(path[:i + 1])
             as_number = output_number_converter((path,))

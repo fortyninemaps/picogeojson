@@ -14,7 +14,7 @@ from .clipping_precision import short_output_edges
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
-from .longitude import LongitudeFrame, longitude_coverage
+from .longitude import longitude_coverage
 from .orientation import planar_polygon_rings, signed_area_twice
 from .polygon_clipping import clip_polygons
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
@@ -42,8 +42,9 @@ serializer_args = """
         unsupported CRSs. False disables cutting. A split can change the
         geometry type. Lines and rings follow the shorter longitude step.
         Exactly 180 degrees retains the supplied direction. Add intermediate
-        vertices to specify a longer route. Full-width bands with both seam
-        sides and a continuous parallel are literal. Winding exteriors keep
+        vertices to specify a longer route. A step between -180 and +180
+        has zero longitude span. To span all longitudes, include intermediate
+        positions along both edges of a band. Winding exteriors keep
         the filled area on their left. Cutting encodes polar caps in their
         coordinates and raises ValueError for unrepresentable boundaries.
 
@@ -329,10 +330,7 @@ def rounded_polygon(polygon: PolygonCoordinates, *, polar: bool,
     if not winding and not filled_area:
         return []
     if digits is not None:
-        # Rounding can turn a sloped half turn into a frame parallel.
-        frame = LongitudeFrame.from_ring(result[0])
-        return [short_output_edges(ring, digits, frame=i == 0 and frame is not None)
-                for i, ring in enumerate(result)]
+        return [short_output_edges(ring, digits) for ring in result]
     return result
 
 

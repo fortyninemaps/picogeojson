@@ -30,7 +30,8 @@ class ClippingHeightTests(unittest.TestCase):
                         self.assertEqual(contacts, [(170, 20, 20)] * 2)
 
     def test_frame_interpolates_height_where_a_local_hole_meets_the_seam(self):
-        shell = [(-180, 0, 0), (180, 0, 0), (180, 20, 20), (-180, 20, 20)]
+        shell = [(-180, 0, 0), (0, 0, 0), (180, 0, 0),
+                 (180, 20, 20), (0, 20, 20), (-180, 20, 20)]
         hole = [(170, 4), (170, 8), (180, 8), (180, 4)]
         for height in (None, 101):
             vertices = hole if height is None else [(*point, height) for point in hole]
