@@ -1,4 +1,6 @@
 Unreleased
+- Preserve valid input bounding boxes, including nested boxes and boxes
+  crossing the date line. Recompute bounds when the output extent changes.
 - Cut polar caps, full-width bands and multi-turn strips, including holes
   crossing the date line. Geographic bounds account for enclosed poles
   and can wrap across the date line for separated components.

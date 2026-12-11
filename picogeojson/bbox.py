@@ -1,13 +1,16 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from decimal import Decimal
 from fractions import Fraction
-from itertools import chain, zip_longest
+from itertools import chain
+from math import isfinite
 from typing import Any, NamedTuple, cast
 
 from ._typing import CRS, Coordinates, LineCoordinates, PolygonCoordinates, Position
 from .crs import _supports_antimeridian_cutting
 from .longitude import crosses_seam, longitude_coverage
 from .polygon_clipping import prepare_polygon
-from .types import Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection
+from .types import (Feature, FeatureCollection, GeoJSONValue, Geometry, GeometryCollection,
+                    SuppliedBounds)
 
 
 class CoordinateSet(NamedTuple):
@@ -71,19 +74,62 @@ def coordinate_sets(source: GeoJSONValue | Mapping[str, Any], crs: CRS | None = 
         yield CoordinateSet(output["type"], output["coordinates"], _supports_antimeridian_cutting(crs))
 
 
-def bounds(groups: Iterable[CoordinateSet], *, uncut: bool = True) -> list[float] | None:
-    """Combine all component intervals before choosing a gap at the date line."""
+def component_boxes(groups: Iterable[CoordinateSet], uncut: bool) -> tuple[bool, list[list[float]]]:
     geographic = True
-    boxes = []
+    boxes: list[list[float]] = []
     for group in groups:
         geographic &= group.geographic
         boxes.extend(group.boxes(uncut))
+    return geographic, boxes
+
+
+def linear_bounds(boxes: list[list[float]]) -> list[float] | None:
     if not boxes:
         return None
     if len(boxes) == 1:
         return boxes[0]
-    box = coordstring_bbox(corner for b in boxes for corner in (b[:len(b)//2], b[len(b)//2:]))
-    if box is None or not geographic:
+    return coordstring_bbox(corner for b in boxes for corner in (b[:len(b)//2], b[len(b)//2:]))
+
+
+def read_bounds(obj: GeoJSONValue, value: object) -> SuppliedBounds | None:
+    """Retain an input box only if it encloses the geometry in every dimension."""
+    if not isinstance(value, (list, tuple)) or len(value) < 4 or len(value) % 2:
+        return None
+    # Ignore malformed metadata, including numbers the JSON writer cannot encode.
+    for v in value:
+        if type(v) is int:
+            if not -(2**63) <= v < 2**64:
+                return None
+        elif isinstance(v, Decimal) and not v.is_finite():
+            return None
+        elif not isinstance(v, (float, Decimal)) or not isfinite(v):
+            return None
+    geographic, boxes = component_boxes(coordinate_sets(obj), uncut=True)
+    limits = linear_bounds(boxes)
+    if limits is None or len(value) != len(limits):
+        return None
+    n = len(limits) // 2
+    if geographic and not (-180 <= value[0] <= 180 and -180 <= value[n] <= 180
+                           and -90 <= value[1] <= value[n + 1] <= 90):
+        return None
+    if any(value[i] > limits[i] or value[n + i] < limits[n + i] for i in range(1, n)):
+        return None
+    result = SuppliedBounds(tuple(value), tuple(limits), geographic)
+    return result if result.covers_longitudes(boxes) else None
+
+
+def bounds(groups: Iterable[CoordinateSet], *, uncut: bool = True,
+           supplied: SuppliedBounds | None = None) -> list[float] | None:
+    """Combine all component intervals before choosing a gap at the date line."""
+    geographic, boxes = component_boxes(groups, uncut)
+    box = linear_bounds(boxes)
+    if box is None:
+        return None
+    # Interior points can enter a wrapped box's gap without changing the extrema.
+    if (supplied is not None and geographic == supplied.geographic
+            and tuple(box) == supplied.limits and supplied.covers_longitudes(boxes)):
+        return list(supplied.values)
+    if not geographic or len(boxes) == 1:
         return box
     ndim = len(box) // 2
     west, east = box[0], box[ndim]
@@ -171,14 +217,32 @@ def coordstring_bbox(coordinates: Iterable[Position]) -> list[float] | None:
     """ Return lower bounds followed by upper bounds, in coordinate axis order.
     Positions without an optional ordinate contribute only to their own axes.
     """
-    lower = []
-    upper = []
-    missing = object()
-    for i, axis in enumerate(zip_longest(*coordinates, fillvalue=missing)):
-        # Every position has x and y. Only optional axes need a missing-value scan.
-        values = (cast(Sequence[float], axis) if i < 2 or missing not in axis
-                  else [cast(float, value) for value in axis if value is not missing])
-        lower.append(min(values))
-        upper.append(max(values))
-    return lower + upper if lower else None
+    positions = iter(coordinates)
+    first = next(positions, None)
+    if first is None:
+        return None
+    lower = list(first)
+    upper = list(first)
+    # Scan large paths without allocating a separate iterator per position.
+    for point in positions:
+        x, y = point[0], point[1]
+        if x < lower[0]:
+            lower[0] = x
+        elif x > upper[0]:
+            upper[0] = x
+        if y < lower[1]:
+            lower[1] = y
+        elif y > upper[1]:
+            upper[1] = y
+        if len(point) > 2:
+            for i in range(2, len(point)):
+                value = point[i]
+                if i == len(lower):
+                    lower.append(value)
+                    upper.append(value)
+                elif value < lower[i]:
+                    lower[i] = value
+                elif value > upper[i]:
+                    upper[i] = value
+    return lower + upper
 

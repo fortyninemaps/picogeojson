@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from reprlib import recursive_repr
-from typing import Any, Generic, TypeAlias, TypeVar, cast
+from typing import Any, Generic, NamedTuple, TypeAlias, TypeVar, cast
 
 from . import validators
 from ._typing import (CRS, CoordinateTransform, FeatureID, LineCoordinates,
@@ -68,7 +68,28 @@ def multipolygon_converter(obj: Iterable[PolygonCoordinates],
     geographic = _supports_antimeridian_cutting(crs)
     return [_prepare_polygon_rings(polygon, geographic) for polygon in polygons]
 
+
+class SuppliedBounds(NamedTuple):
+    """Keep the author's box and the original axis limits, independent of mutable coordinates."""
+
+    values: tuple[float, ...]
+    limits: tuple[float, ...]
+    geographic: bool
+
+    def covers_longitudes(self, boxes: list[list[float]]) -> bool:
+        n = len(self.values) // 2
+        west, east = self.values[0], self.values[n]
+        if west <= east:
+            return west <= self.limits[0] and east >= self.limits[n]
+        # A single connected path must fit entirely on one side of the gap.
+        return (self.geographic and -180 <= self.limits[0] and self.limits[n] <= 180
+                and all(b[0] >= west or b[len(b)//2] <= east for b in boxes))
+
+
 class After(Generic[_Visited]):
+    # Optional read metadata does not participate in construction or comparison.
+    _supplied_bounds: SuppliedBounds | None = None
+
     @recursive_repr()
     def __repr__(self) -> str:
         if not is_dataclass(self):
@@ -81,6 +102,10 @@ class After(Generic[_Visited]):
     def __getstate__(self) -> tuple[object, ...] | dict[str, object]:
         if not is_dataclass(self):
             return vars(self)
+        if self._supplied_bounds is not None:
+            state = {member.name: getattr(self, member.name) for member in fields(self)}
+            state["_supplied_bounds"] = self._supplied_bounds
+            return state
         # A positional state can also be loaded by older releases.
         return tuple(getattr(self, member.name) for member in fields(self))
 
@@ -91,6 +116,8 @@ class After(Generic[_Visited]):
         members = fields(self)
         if isinstance(state, tuple):
             state = {member.name: value for member, value in zip(members, state)}
+        elif "_supplied_bounds" in state:
+            self._supplied_bounds = cast(SuppliedBounds, state["_supplied_bounds"])
         for member in members:
             if member.name in state:
                 object.__setattr__(self, member.name, state[member.name])
@@ -212,7 +239,7 @@ class GeometryCollection(After["Geometry"]):
     def after(self, func: Callable[[Geometry], _Result],
               cond: Callable[[Geometry], object] = true) -> GeometryCollection | _Result:
         geometries = cast("list[Geometry]", [g.after(func, cond=cond) for g in self.geometries])
-        geom = GeometryCollection(geometries, crs=self.crs)
+        geom = _retain_bounds(GeometryCollection(geometries, crs=self.crs), self)
         return func(geom) if cond(self) else geom
 
     def transform(self, func: CoordinateTransform) -> GeometryCollection:
@@ -221,7 +248,7 @@ class GeometryCollection(After["Geometry"]):
 
     def map(self, func: Callable[[Geometry], Geometry]) -> GeometryCollection:
         """ Apply *func* to each member. """
-        return GeometryCollection(list(map(func, self.geometries)), crs=self.crs)
+        return _retain_bounds(GeometryCollection(list(map(func, self.geometries)), crs=self.crs), self)
 
     def flatmap(self, func: Callable[[Geometry], GeometryCollection]) -> GeometryCollection:
         """ Apply *func* to each member and concatenate the resulting geometries. """
@@ -250,7 +277,7 @@ class Feature(After["Geometry | Feature"]):
         geometry = self.geometry
         if geometry is not None:
             geometry = cast("Geometry | None", geometry.after(func, cond=cond))
-        f = Feature(geometry, self.properties, id=self.id, crs=self.crs)
+        f = _retain_bounds(Feature(geometry, self.properties, id=self.id, crs=self.crs), self)
         return func(f) if cond(self) else f
 
     def transform(self, func: CoordinateTransform) -> Feature:
@@ -261,12 +288,12 @@ class Feature(After["Geometry | Feature"]):
     def map_geometry(self, func: Callable[[Geometry], Geometry | None]) -> Feature:
         """ Return a new feature, applying *func* if it has a geometry. """
         geometry = self.geometry
-        return Feature(func(geometry) if geometry is not None else None,
-                       self.properties, self.id, self.crs)
+        mapped = func(geometry) if geometry is not None else None
+        return _retain_bounds(Feature(mapped, self.properties, self.id, self.crs), self)
 
     def map_properties(self, func: Callable[[Properties], Properties]) -> Feature:
         """ Return a new feature with *func* applied to its properties. """
-        return Feature(self.geometry, func(self.properties), self.id, self.crs)
+        return _retain_bounds(Feature(self.geometry, func(self.properties), self.id, self.crs), self)
 
 @dataclass(order=True, repr=False, slots=True)
 class FeatureCollection(After["GeoJSONValue"]):
@@ -283,7 +310,7 @@ class FeatureCollection(After["GeoJSONValue"]):
     def after(self, func: Callable[[GeoJSONValue], _Result],
               cond: Callable[[GeoJSONValue], object] = true) -> FeatureCollection | _Result:
         features = cast(list[Feature], [f.after(func, cond=cond) for f in self.features])
-        fc = FeatureCollection(features, crs=self.crs)
+        fc = _retain_bounds(FeatureCollection(features, crs=self.crs), self)
         return func(fc) if cond(self) else fc
 
     def transform(self, func: CoordinateTransform) -> FeatureCollection:
@@ -292,7 +319,7 @@ class FeatureCollection(After["GeoJSONValue"]):
 
     def map(self, func: Callable[[Feature], Feature]) -> FeatureCollection:
         """ Apply *func* to each member. """
-        return FeatureCollection(list(map(func, self.features)), crs=self.crs)
+        return _retain_bounds(FeatureCollection(list(map(func, self.features)), crs=self.crs), self)
 
     def flatmap(self, func: Callable[[Feature], FeatureCollection]) -> FeatureCollection:
         """ Apply *func* to each member and concatenate the resulting features. """
@@ -303,6 +330,13 @@ class FeatureCollection(After["GeoJSONValue"]):
 
 GeoJSONValue: TypeAlias = Geometry | Feature | FeatureCollection
 _GeoJSON = TypeVar("_GeoJSON", bound=GeoJSONValue)
+
+
+def _retain_bounds(obj: _GeoJSON, source: _GeoJSON) -> _GeoJSON:
+    """Share immutable input bounds across maps. The writer checks the new geometry."""
+    if source._supplied_bounds is not None:
+        obj._supplied_bounds = source._supplied_bounds
+    return obj
 
 
 def _with_inherited_crs(obj: _GeoJSON, inherited_crs: CRS | None) -> _GeoJSON:

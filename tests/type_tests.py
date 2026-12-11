@@ -164,6 +164,13 @@ class GeometryCompatibilityTests(unittest.TestCase):
                 restored.__setstate__(state)
                 self.assertEqual(restored, expected)
 
+    def test_supplied_bounds_survive_pickle_without_changing_point_comparison(self):
+        source = {"type": "Point", "coordinates": [1, 2], "bbox": [0, 0, 3, 4]}
+        point = pico.fromdict(source).raw
+        restored = pickle.loads(pickle.dumps(point))
+        self.assertEqual(restored, pico.Point([1, 2], pico.DEFAULTCRS))
+        self.assertEqual(pico.todict(restored), source)
+
 class FuncTests(unittest.TestCase):
 
     def test_transforms_handle_unlocated_feature(self):

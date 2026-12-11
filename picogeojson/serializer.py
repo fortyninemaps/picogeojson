@@ -48,7 +48,9 @@ serializer_args = """
         coordinates and raises ValueError for unrepresentable boundaries.
 
     write_bbox
-        Attempt to write a `bbox` member (default True).
+        Write bounds for the object (default True). Preserve valid input
+        bounds, including nested ones, while the axis limits are unchanged.
+        False suppresses all bounds.
 
     write_crs
         False omits CRS metadata. True writes legacy CRS declarations at the
@@ -180,8 +182,9 @@ class Serializer:
 
     def _add_bbox(self, data: dict[str, Any], root: bool, source: GeoJSONValue,
                   crs: CRS | None) -> None:
-        if root and self.write_bbox:
-            bb = bounds(coordinate_sets(source, crs, data), uncut=self.antimeridian_cutting is False)
+        if self.write_bbox and (root or source._supplied_bounds is not None):
+            bb = bounds(coordinate_sets(source, crs, data), uncut=self.antimeridian_cutting is False,
+                        supplied=source._supplied_bounds)
             if bb is not None:
                 data["bbox"] = bb
 

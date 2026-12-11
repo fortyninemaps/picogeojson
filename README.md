@@ -42,7 +42,9 @@ raises `ValueError` for unsupported CRSs. `False` disables cutting for all
 geometries. See [Longitude paths and polar regions](#longitude-paths-and-polar-regions)
 for how the writer interprets long edges.
 
-**`write_bbox`**: *bool*: Write an optional `bbox` member to the GeoJSON object.
+**`write_bbox`** (*bool*, default `True`) writes a bounding box when the
+object has coordinates. Set it to `False` to omit all bounding boxes.
+See [Reading and writing bounds](#reading-and-writing-bounds).
 
 **`write_crs`**: *bool | None*. Whether to force or prevent the writing of
 legacy CRS declarations. By default, CRS declarations are only written on
@@ -103,6 +105,31 @@ The writer may insert a collinear vertex if converting to floating point or
 rounding would send an edge around the other side of the globe. If the
 requested decimal grid has no such vertex, the writer raises `ValueError`.
 Use more digits or add intermediate positions before serialization.
+
+### Reading and writing bounds
+
+The reader retains valid `bbox` members on geometries, features and
+collections, including nested objects. A supplied box can include a margin
+around the coordinates or span the antimeridian.
+
+```python
+source = {
+    "type": "MultiPoint",
+    "coordinates": [[177, -20], [-178, -16]],
+    "bbox": [176, -21, -177, -15],
+}
+islands = picogeojson.fromdict(source).raw
+picogeojson.todict(islands)["bbox"]  # [176, -21, -177, -15]
+```
+
+The writer reuses the supplied box while the axis limits stay the same
+and the box still covers every connected part of the output. If editing,
+rounding or cutting changes those limits, the writer computes fresh bounds.
+Malformed boxes and boxes that exclude part of the geometry are ignored.
+Objects without coordinates get no box.
+
+Foreign members such as a top-level `title` are ignored on input. To retain
+application data on a Feature, put it in `properties`.
 
 ### Reading and transforming data
 

@@ -1,7 +1,7 @@
 import copy
 from collections.abc import Mapping
 from os import PathLike
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 import orjson
 
@@ -11,6 +11,7 @@ from .types import (Point, LineString, Polygon,
                     Geometry, GeoJSONValue)
 
 from ._typing import CRS, FilePath, Readable, ReadablePath
+from .bbox import read_bounds
 from .crs import DEFAULTCRS
 
 from .geojson import GeoJSON
@@ -19,6 +20,15 @@ from .docstrings import docstring_insert
 from .validators import validate_coordinates
 
 _Source: TypeAlias = FilePath | Readable | ReadablePath
+_Value = TypeVar("_Value", bound=GeoJSONValue)
+
+
+def with_input_bounds(obj: _Value, data: Mapping[str, Any]) -> _Value:
+    """Attach optional bounds to a freshly parsed object."""
+    if "bbox" in data:
+        obj._supplied_bounds = read_bounds(obj, data["bbox"])
+    return obj
+
 
 deserializer_args = """
     Parameters
@@ -93,7 +103,7 @@ class Deserializer:
         geom = cast(Geometry, self._deserialize(geometry, crs)) if geometry is not None else None
         prop = o["properties"]
         fid = o.get("id", None)
-        return Feature(geom, prop, fid, crs)
+        return with_input_bounds(Feature(geom, prop, fid, crs), o)
 
     def _parseFeatureCollection(self, o: Mapping[str, Any], crs: CRS | None) -> FeatureCollection:
         features = [self._parseFeature(f, f.get("crs", crs)) for f in o["features"]]
@@ -106,7 +116,8 @@ class Deserializer:
         if t == "FeatureCollection":
             raw = self._parseFeatureCollection(d, crs)
         elif t == "Feature":
-            raw = self._parseFeature(d, crs)
+            # Collection members also pass through _parseFeature directly.
+            return self._parseFeature(d, crs)
         elif t == "Point":
             raw = self._parsePoint(d, crs)
         elif t == "MultiPoint":
@@ -123,7 +134,7 @@ class Deserializer:
             raw = self._parseGeometryCollection(d, crs)
         else:
             raise TypeError("Unrecognized type {0}".format(t))
-        return raw
+        return with_input_bounds(raw, d)
 
     def deserialize(self, d: Mapping[str, Any]) -> GeoJSON:
         return GeoJSON(self._deserialize(d, self.defaultcrs))

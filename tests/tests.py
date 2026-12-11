@@ -36,6 +36,14 @@ class DeserializerTests(unittest.TestCase):
         self.assertEqual(res.raw.coordinates, [100.0, 0.0])
         return
 
+    def test_foreign_members_are_ignored_but_feature_properties_survive(self):
+        point = {"type": "Point", "coordinates": [1, 2]}
+        feature = {"type": "Feature", "geometry": point, "properties": {"title": "Example"}}
+        source = {**feature, "title": "Foreign", "geometry": {**point, "title": "Foreign"}}
+        for parsed in (pico.fromdict(source), pico.fromstring(json.dumps(source))):
+            self.assertEqual(pico.todict(parsed.raw, write_bbox=False), feature)
+            self.assertEqual(json.loads(pico.tostring(parsed.raw.geometry, write_bbox=False)), point)
+
     def test_fromdict(self):
         d = {
                 "type": "Feature",
@@ -1541,6 +1549,122 @@ class OrientationTests(unittest.TestCase):
         self.assertEqual(pico.MultiPolygon([[shell, hole]]).coordinates, [expected])
 
 class BboxTests(unittest.TestCase):
+
+    def test_supplied_bounds_can_differ_from_the_tight_fiji_bounds(self):
+        points = [[177, -20], [-178, -16]]
+        for box in ([177, -20, -178, -16], [176, -21, -177, -15], [-178, -20, 177, -16]):
+            source = {"type": "MultiPoint", "coordinates": points, "bbox": box}
+            for read in (pico.fromdict(source), pico.fromstring(json.dumps(source))):
+                with self.subTest(box=box):
+                    obj = read.raw
+                    self.assertEqual(pico.todict(obj), source)
+                    self.assertEqual(json.loads(pico.tostring(obj)), source)
+                    self.assertEqual(bbox.geom_bbox(obj), [177, -20, -178, -16])
+                    self.assertNotIn("bbox", pico.todict(obj, write_bbox=False))
+
+    def test_nested_supplied_bounds_are_independent(self):
+        point = {"type": "Point", "coordinates": [1, 2, 3], "bbox": [0, 1, 2, 2, 3, 4]}
+        geometry = {"type": "GeometryCollection", "geometries": [point],
+                    "bbox": [-1, 0, 1, 3, 4, 5]}
+        feature = {"type": "Feature", "geometry": geometry, "properties": {},
+                   "bbox": [-2, -1, 0, 4, 5, 6]}
+        source = {"type": "FeatureCollection", "features": [feature], "bbox": [-3, -2, -1, 5, 6, 7]}
+        for read in (pico.fromdict(source), pico.fromfile(io.StringIO(json.dumps(source)))):
+            obj = read.raw
+            self.assertEqual(pico.todict(obj), source)
+            self.assertEqual(pico.todict(obj.features[0]), feature)
+            self.assertNotIn('"bbox"', pico.tostring(obj, write_bbox=False))
+            obj.features[0].geometry.geometries[0].coordinates = [2, 2, 3]
+            result = pico.todict(obj)
+            member = result["features"][0]
+            for part in (result, member, member["geometry"], member["geometry"]["geometries"][0]):
+                self.assertEqual(part["bbox"], [2, 2, 3, 2, 2, 3])
+
+    def test_input_and_output_bounds_are_not_aliased(self):
+        source = {"type": "Point", "coordinates": [1, 2], "bbox": [0, 0, 5, 5]}
+        obj = pico.fromdict(source).raw
+        source["bbox"][0] = -5
+        pico.todict(obj)["bbox"][1] = -10
+        self.assertEqual(pico.todict(obj)["bbox"], [0, 0, 5, 5])
+
+    def test_property_changes_preserve_bounds_and_geometry_changes_recompute_them(self):
+        point = {"type": "Point", "coordinates": [1, 2]}
+        feature = {"type": "Feature", "geometry": point, "properties": {}, "bbox": [0, 0, 5, 5]}
+        source = {"type": "FeatureCollection", "features": [feature], "bbox": [-1, -1, 6, 6]}
+        parsed = pico.fromdict(source)
+        edited = parsed.map_features(lambda f: f.map_properties(lambda _: {"name": "A"}))
+        self.assertEqual(pico.todict(edited.raw),
+                         {**source, "features": [{**feature, "properties": {"name": "A"}}]})
+        moved = edited.raw.map(lambda f: f.map_geometry(lambda _: pico.Point((3, 4))))
+        result = pico.todict(moved)
+        self.assertEqual(result["bbox"], [3, 4, 3, 4])
+        self.assertEqual(result["features"][0]["bbox"], [3, 4, 3, 4])
+        self.assertEqual(pico.todict(parsed.raw), source)
+
+    def test_wrapped_bounds_are_rechecked_even_when_extrema_are_unchanged(self):
+        source = {"type": "MultiPoint", "coordinates": [[177, -20], [-178, -16], [178, -18]],
+                  "bbox": [176, -21, -177, -15]}
+        obj = pico.fromdict(source).raw
+        obj.coordinates[2][0] = 0
+        self.assertEqual(pico.todict(obj)["bbox"], bbox.geom_bbox(obj))
+        self.assertNotEqual(pico.todict(obj)["bbox"], source["bbox"])
+
+    def test_recompute_after_transform_rounding_or_coordinate_edit(self):
+        source = {"type": "Point", "coordinates": [1.1, 2.2], "bbox": [0, 0, 5, 5]}
+        obj = pico.fromdict(source).raw
+        self.assertEqual(pico.todict(obj.transform(lambda p: (2, 3)))["bbox"], [2, 3, 2, 3])
+        self.assertEqual(pico.todict(obj, precision=0)["bbox"], [1, 2, 1, 2])
+        self.assertEqual(pico.todict(obj)["bbox"], source["bbox"])
+        obj.coordinates[0] = 4
+        self.assertEqual(pico.todict(obj)["bbox"], [4, 2.2, 4, 2.2])
+
+    def test_unusable_bounds_fall_back_to_computed_bounds(self):
+        for box in (None, {}, "1234", [1, 2], [0, 0, 0, 3, 4, 5], [0, 0, 1, 2, 3],
+                    [0, False, 3, 4], [0, 0, "3", 4], [0, 0, math.inf, 4], [math.nan, 0, 3, 4],
+                    [Decimal("sNaN"), 0, 3, 4], [0, 0, 2**64, 4],
+                    [0, 3, 4, 1], [0, 0, 4, 91], [-200, 0, 4, 4], [3, 0, 4, 4]):
+            with self.subTest(box=box):
+                obj = pico.fromdict({"type": "Point", "coordinates": [1, 2], "bbox": box}).raw
+                self.assertEqual(pico.todict(obj)["bbox"], [1, 2, 1, 2])
+
+    def test_supplied_bounds_must_contain_whole_paths_and_all_axes(self):
+        source = {"type": "LineString", "coordinates": [[177, -20, 1], [-178, -16, 2]],
+                  "bbox": [176, -21, 0, -177, -15, 3]}
+        line = pico.fromdict(source).raw
+        self.assertEqual(pico.todict(line, antimeridian_cutting=False)["bbox"],
+                         [-178, -20, 1, 177, -16, 2])
+        cut = pico.todict(line)
+        self.assertEqual(cut["bbox"], [-180, -20, 1, 180, -16, 2])
+        split = {**cut, "bbox": source["bbox"]}
+        self.assertEqual(pico.todict(pico.fromdict(split).raw), split)
+        split["bbox"] = [176, -21, 0, -177, -15, 1]
+        self.assertEqual(pico.todict(pico.fromdict(split).raw), cut)
+
+    def test_projected_bounds_use_linear_axes(self):
+        crs = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        source = {"type": "MultiPoint", "coordinates": [[177, -20], [-178, -16]],
+                  "bbox": [-200, -300, 200, 300]}
+        obj = pico.fromdict(source, defaultcrs=crs).raw
+        self.assertEqual(pico.todict(obj, write_crs=False), source)
+        source["bbox"] = [176, -21, -177, -15]
+        obj = pico.fromdict(source, defaultcrs=crs).raw
+        self.assertEqual(pico.todict(obj)["bbox"], [-178, -20, 177, -16])
+
+    def test_supplied_bounds_must_include_enclosed_poles(self):
+        cap = {"type": "Polygon", "coordinates": [[[0, 80], [120, 80], [-120, 81], [0, 80]]]}
+        padded = [-180, 75, 180, 90]
+        for box, expected in ((padded, padded), ([-130, 75, 130, 89], [-180, 80, 180, 90])):
+            obj = pico.fromdict({**cap, "bbox": box}).raw
+            for cut in (False, True):
+                self.assertEqual(pico.todict(obj, antimeridian_cutting=cut)["bbox"], expected)
+
+    def test_no_supplied_bounds_for_missing_or_collapsed_geometry(self):
+        for source in ({"type": "Feature", "geometry": None, "properties": {}},
+                       {"type": "FeatureCollection", "features": []},
+                       {"type": "GeometryCollection", "geometries": []},
+                       {"type": "Polygon", "coordinates": [[[0, 0], [.1, 0], [0, .1], [0, 0]]]}):
+            obj = pico.fromdict({**source, "bbox": [-1, -1, 1, 1]}).raw
+            self.assertNotIn("bbox", pico.todict(obj, precision=0))
 
     def test_pole_touching_slice_keeps_its_longitude_bounds(self):
         polygon = pico.Polygon([[(-20, 80), (30, 80), (5, 90), (-20, 80)]])
