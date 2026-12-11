@@ -174,8 +174,9 @@ def coordstring_bbox(coordinates: Iterable[Position]) -> list[float] | None:
     lower = []
     upper = []
     missing = object()
-    for axis in zip_longest(*coordinates, fillvalue=missing):
-        values = (cast(Sequence[float], axis) if missing not in axis
+    for i, axis in enumerate(zip_longest(*coordinates, fillvalue=missing)):
+        # Every position has x and y. Only optional axes need a missing-value scan.
+        values = (cast(Sequence[float], axis) if i < 2 or missing not in axis
                   else [cast(float, value) for value in axis if value is not missing])
         lower.append(min(values))
         upper.append(max(values))

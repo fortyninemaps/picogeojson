@@ -8,17 +8,18 @@ import orjson
 
 from ._typing import (CRS, Coordinates, FilePath, LineCoordinates, MultiPolygonCoordinates,
                       PolygonCoordinates, Writable, WritablePath)
-from .antimeridian import antimeridian_cut, _cut_multipolygon, _split_line
+from .antimeridian import split_line
 from .bbox import bounds, coordinate_sets
 from .clipping_precision import short_output_edges
 from .crs import _require_antimeridian_cutting_crs, _supports_antimeridian_cutting
 from .docstrings import docstring_insert
 from .funcs import identity
 from .longitude import LongitudeFrame, longitude_coverage
-from .orientation import signed_area_twice
+from .orientation import planar_polygon_rings, signed_area_twice
+from .polygon_clipping import clip_polygons
 from .types import (CoordinateGeometry, Feature, FeatureCollection, GeoJSONValue,
                     Geometry, GeometryCollection, LineString, MultiLineString,
-                    MultiPolygon, Polygon, _planar_polygon_rings)
+                    MultiPolygon, Polygon)
 from .validators import validate_coordinates
 
 
@@ -128,31 +129,24 @@ class Serializer:
             coordinates = [part for line in cast(MultiLineString, geom).coordinates
                            for part in self._prepare_line_parts(line)]
         else:
-            if cut and isinstance(geom, MultiPolygon):
-                clipped = _cut_multipolygon(geom, reuse_validated=True)
-                if clipped is geom:
-                    # Keep polygon and ring lists in todict() independent of the geometry.
-                    validated_coordinates = [[list(ring) for ring in polygon]
-                                             for polygon in geom.coordinates]
+            if isinstance(geom, (Polygon, MultiPolygon)) and (cut or not _supports_antimeridian_cutting(crs)):
+                source = geom.coordinates if isinstance(geom, MultiPolygon) else [geom.coordinates]
+                clipped = clip_polygons(source) if cut else source
+                if clipped is not source:
+                    validate_coordinates("MultiPolygon", clipped)
+                # Clipped and projected polygons both have planar interiors.
+                # Keep output ring lists independent even for untouched members.
+                polygons_out = [planar_polygon_rings(part) for part in clipped]
+                if isinstance(geom, Polygon) and len(polygons_out) == 1:
+                    validated_coordinates = polygons_out[0]
                 else:
-                    validated_coordinates = clipped.coordinates
-            elif cut and geometry_type == "Polygon":
-                geom = antimeridian_cut(cast(Polygon, geom))
-                geometry_type = type(geom).__name__
-                validated_coordinates = geom.coordinates
-            elif not cut and crs is not None and (
-                isinstance(geom, (Polygon, MultiPolygon)) and not _supports_antimeridian_cutting(crs)
-            ):
-                if isinstance(geom, Polygon):
-                    validated_coordinates = _planar_polygon_rings(geom.coordinates)
-                else:
-                    validated_coordinates = [_planar_polygon_rings(polygon)
-                                             for polygon in geom.coordinates]
+                    geometry_type = "MultiPolygon"
+                    validated_coordinates = polygons_out
             coordinates = self.prepare_coords(validated_coordinates)
 
         if coordinates is not validated_coordinates:
             validate_coordinates(geometry_type, coordinates)
-        if self.prepare_coords is not identity and geometry_type in ("Polygon", "MultiPolygon"):
+        if self._precision is not None and geometry_type in ("Polygon", "MultiPolygon"):
             polygons = (cast(MultiPolygonCoordinates, coordinates) if geometry_type == "MultiPolygon"
                         else (cast(PolygonCoordinates, coordinates),))
             polar = not cut and _supports_antimeridian_cutting(crs)
@@ -175,8 +169,8 @@ class Serializer:
 
     def _prepare_line_parts(self, coordinates: LineCoordinates) -> list[LineCoordinates]:
         parts = [short_output_edges(cast(LineCoordinates, self.prepare_coords(part)), self._precision)
-                 for part in _split_line(coordinates)]
-        if len(parts) == 1 or self.prepare_coords is identity:
+                 for part in split_line(coordinates)]
+        if len(parts) == 1 or self._precision is None:
             return parts
 
         # Rounding can collapse a short fragment at the seam.

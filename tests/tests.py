@@ -14,7 +14,7 @@ from picogeojson.transformations import merge, burst
 import picogeojson.bbox as bbox
 from picogeojson.serializer import fixed_precision
 from picogeojson.geojson import GeoJSON
-from picogeojson.polygon_clipping import frame_latitudes
+from picogeojson.longitude import LongitudeFrame
 
 from type_tests import (AfterTests, ClosedRingTests, FuncTests, GeometryCompatibilityTests,
                         InvalidCoordTests, ValidatorTests)
@@ -1313,10 +1313,11 @@ class AntimerdianTests(unittest.TestCase):
 
     def test_world_frame_recognition_requires_one_perimeter_traversal(self):
         a, b, c, d = (-180, -90), (180, -90), (180, 90), (-180, 90)
-        for ring in ([a, b, c, d, a, b, c, d, a], [a, b, c, b, c, d, a],
-                     [a, b, c, (-160, 80), d, a], [a, b, d, c, a]):
+        for ring in ([a, b, c, d, a, b, c, d, a], [a, b, c, b, c, d, a], [a, b, d, c, a]):
             with self.subTest(ring=ring):
-                self.assertIsNone(frame_latitudes(ring))
+                self.assertIsNone(LongitudeFrame.from_ring(ring))
+        self.assertEqual(LongitudeFrame.from_ring([a, b, c, d, a]), LongitudeFrame(-90, 90))
+        self.assertEqual(LongitudeFrame.from_ring([a, b, c, (-160, 80), d, a]), LongitudeFrame(-90, None))
 
     def test_isolated_contact_at_the_antimeridian(self):
         shell = [(180, -90, 7), (-180, -90, 7), (-60, 0, 10), (60, 0, 16)]

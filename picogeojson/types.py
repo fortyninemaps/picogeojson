@@ -10,7 +10,7 @@ from . import validators
 from ._typing import (CRS, CoordinateTransform, FeatureID, LineCoordinates,
                       PolygonCoordinates, Position, Properties)
 from .crs import _supports_antimeridian_cutting
-from .orientation import is_counterclockwise
+from .orientation import is_counterclockwise, planar_polygon_rings
 from .funcs import true
 from .longitude import longitude_coverage
 
@@ -67,11 +67,6 @@ def multipolygon_converter(obj: Iterable[PolygonCoordinates],
     validators.validate_coordinates("MultiPolygon", polygons, allow_open_rings=True)
     geographic = _supports_antimeridian_cutting(crs)
     return [_prepare_polygon_rings(polygon, geographic) for polygon in polygons]
-
-def _planar_polygon_rings(rings: PolygonCoordinates) -> PolygonCoordinates:
-    # An untagged geometry may inherit a projected CRS at write time.
-    return [ring[::-1] if bool(i) is is_counterclockwise(ring) else ring
-            for i, ring in enumerate(rings)]
 
 class After(Generic[_Visited]):
     @recursive_repr()
@@ -316,7 +311,7 @@ def _with_inherited_crs(obj: _GeoJSON, inherited_crs: CRS | None) -> _GeoJSON:
         obj.crs = inherited_crs
         if isinstance(obj, (Polygon, MultiPolygon)) and not _supports_antimeridian_cutting(inherited_crs):
             if isinstance(obj, Polygon):
-                obj.coordinates = list(_planar_polygon_rings(obj.coordinates))
+                obj.coordinates = planar_polygon_rings(obj.coordinates)
             else:
-                obj.coordinates = [_planar_polygon_rings(polygon) for polygon in obj.coordinates]
+                obj.coordinates = [planar_polygon_rings(polygon) for polygon in obj.coordinates]
     return obj

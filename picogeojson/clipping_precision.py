@@ -5,16 +5,14 @@ from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from functools import cache
-from itertools import islice, pairwise
-from math import gcd, inf, nextafter
+from itertools import chain, islice, pairwise
+from math import ceil, floor, gcd, inf, nextafter
 from numbers import Rational
+from typing import Literal
 
 from ._typing import LineCoordinates, PolygonCoordinates, Position
-from .clipping_topology import VertexIndex, XY
+from .clipping_topology import ExactPolygon, ExactRing, VertexIndex, XY, position_at_node
 from .longitude import crosses_seam
-
-
-ExactPolygon = list[list[tuple[Fraction, ...]]]
 
 
 _JSON_INT_MIN = -(1 << 63)
@@ -129,18 +127,17 @@ def certify_conversion(source: Sequence[ExactPolygon], target: Sequence[ExactPol
                         raise ValueError("cannot preserve polygon topology at floating-point precision")
 
 
-def _node_seam_contacts(ring: list[tuple[Fraction, ...]], vertices: VertexIndex,
+def _node_seam_contacts(ring: ExactRing, vertices: VertexIndex,
                         meridians: tuple[int, ...], *,
-                        pinned: set[Fraction] | None = None) -> list[tuple[Fraction, ...]]:
+                        pinned: set[Fraction] | None = None) -> ExactRing:
     """Retain fixed contacts along edges whose seam latitude will move."""
     refined = [ring[0]]
     for a, b in pairwise(ring):
         if a[0] != b[0] and any(p[0] in meridians and
                                   (float(p[1]) != p[1] or (pinned is not None and p[1] not in pinned))
                                   for p in (a, b)):
-            for x, y in vertices.on_segment((a[0], a[1]), (b[0], b[1])):
-                t = (x - a[0]) / (b[0] - a[0])
-                refined.append((x, y, *(u + (v - u)*t for u, v in zip(a[2:], b[2:]))))
+            for xy in vertices.on_segment((a[0], a[1]), (b[0], b[1])):
+                refined.append(position_at_node(a, b, xy))
         refined.append(b)
     return refined if len(refined) != len(ring) else ring
 
@@ -167,16 +164,45 @@ def needs_seam_rounding(polygon: ExactPolygon, meridians: tuple[int, ...] = (-18
     return any(p[0] in meridians and p[1] != float(p[1]) for ring in polygon for p in ring)
 
 
+def _contact_index(polygons: Sequence[ExactPolygon], fixed_rings: Iterable[LineCoordinates],
+                   meridian: Literal[0, 180]) -> VertexIndex:
+    """Index only vertices reachable by an edge incident to a moving meridian."""
+    rings = list(chain.from_iterable(polygons))
+    west, east = -meridian, meridian
+    if meridian == 180:
+        # A change in latitude cannot extend an edge's longitude interval.
+        # Round the bounds outwards to filter native points before conversion.
+        # Even exact crossings may move on retry, but the poles stay pinned.
+        for ring in rings:
+            for a, b in pairwise(ring):
+                if a[0] == b[0] or (a[1] == b[1] and a[1] in (-90, 90)):
+                    continue
+                if a[0] == -180 or b[0] == -180:
+                    west = max(west, ceil(max(a[0], b[0])))
+                if a[0] == 180 or b[0] == 180:
+                    east = min(east, floor(min(a[0], b[0])))
+
+    # Only interior contacts count. At Greenwich both bounds are zero,
+    # so all off-meridian vertices remain candidates.
+    seams = (-meridian, meridian)
+    exact = ((p[0], p[1]) for ring in rings for p in ring
+             if (p[0] < west or p[0] > east) and p[0] not in seams)
+    fixed = ((Fraction(p[0]), Fraction(p[1])) for ring in fixed_rings for p in ring
+             if p[0] < west or p[0] > east)
+    return VertexIndex(chain(exact, fixed))
+
+
 def place_seam_latitudes(
-    polygons: list[ExactPolygon], *, pinned: Iterable[Fraction], meridians: tuple[int, ...] = (-180, 180),
+    polygons: list[ExactPolygon], *, pinned: Iterable[Fraction], meridian: Literal[0, 180] = 180,
+    fixed_rings: Iterable[LineCoordinates] = (),
 ) -> tuple[list[ExactPolygon], dict[Fraction, float]]:
-    """Return the exact parts with any required contact vertices and their shared latitude overrides."""
+    """Place shared intersections, accounting for fixed rings away from the seam."""
+    meridians = (-180, 180) if meridian else (0,)
     moving = [i for i, polygon in enumerate(polygons) if needs_seam_rounding(polygon, meridians)]
     if not moving:
         return polygons, {}
 
-    vertices = VertexIndex((p[0], p[1]) for poly in polygons for ring in poly for p in ring
-                           if p[0] not in meridians)
+    vertices = _contact_index(polygons, fixed_rings, meridian)
     refined = polygons.copy()
     for i in moving:
         refined[i] = [_node_seam_contacts(ring, vertices, meridians) for ring in polygons[i]]

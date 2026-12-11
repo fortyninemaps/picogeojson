@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from itertools import pairwise
 
-from ._typing import LineCoordinates
+from ._typing import LineCoordinates, PolygonCoordinates
 
 
 def is_counterclockwise(ring: LineCoordinates) -> bool:
@@ -41,6 +41,12 @@ def is_counterclockwise(ring: LineCoordinates) -> bool:
     x, y = Fraction(xmin), Fraction(ymin)
     return ((Fraction(after[0]) - x) * (Fraction(before[1]) - y)
             > (Fraction(before[0]) - x) * (Fraction(after[1]) - y))
+
+
+def planar_polygon_rings(rings: PolygonCoordinates) -> list[LineCoordinates]:
+    """Copy closed rings, orienting the exterior counterclockwise and holes clockwise."""
+    return [list(reversed(ring)) if bool(i) is is_counterclockwise(ring) else list(ring)
+            for i, ring in enumerate(rings)]
 
 
 def signed_area_twice(ring: Sequence[tuple[Fraction, ...]]) -> Fraction | int:

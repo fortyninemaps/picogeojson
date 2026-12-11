@@ -40,7 +40,7 @@ class LongitudeFrame(NamedTuple):
     @classmethod
     def from_ring(cls, ring: LineCoordinates) -> "LongitudeFrame | None":
         """Recognize a literal band even if one shore is irregular."""
-        if not spans_hemispheres(ring):
+        if -180 not in map(_longitude, ring):
             return None
         # Each shore leaves one seam side and arrives at the other. Walk
         # cyclically so a different first vertex yields the same two shores.

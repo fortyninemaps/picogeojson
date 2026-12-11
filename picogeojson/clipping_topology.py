@@ -8,6 +8,18 @@ from operator import itemgetter
 
 XY = tuple[Fraction, Fraction]
 Edge = tuple[XY, XY]
+ExactPosition = tuple[Fraction, ...]
+ExactRing = list[ExactPosition]
+ExactPolygon = list[ExactRing]
+
+
+def position_at_node(a: ExactPosition, b: ExactPosition, xy: XY) -> ExactPosition:
+    """Interpolate common ordinates at a point on an edge."""
+    if len(a) == 2 or len(b) == 2:
+        return xy
+    axis = 0 if a[0] != b[0] else 1
+    fraction = (xy[axis] - a[axis]) / (b[axis] - a[axis])
+    return (*xy, *(start + (end - start) * fraction for start, end in zip(a[2:], b[2:])))
 
 
 class VertexIndex:
@@ -52,6 +64,14 @@ def node_contacts(edges: list[Edge], source_rings: dict[Edge, int],
         vertices[owner].update(edge)
     if len(vertices) < 2:
         return edges
+    if len(vertices) == 2:
+        # The two shores of a polar band often occupy disjoint latitude
+        # ranges. Equality still allows a contact on the common parallel.
+        first, second = vertices.values()
+        latitude = itemgetter(1)
+        if (max(map(latitude, first)) < min(map(latitude, second))
+                or max(map(latitude, second)) < min(map(latitude, first))):
+            return edges
     # Each source ring is simple. For a large shell and a few small
     # holes, the shell only needs to query the small set of hole vertices.
     largest = max(vertices, key=lambda key: len(vertices[key]))
