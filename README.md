@@ -225,15 +225,56 @@ split_points = picogeojson.burst(merged_points)
 
 ## Performance
 
-The benchmark reads a 6.28 MB GeoJSON file containing 1,261 Australian coastline
-features and saves it to a fresh temporary file. Times are medians of 12 serial
-runs after warm-up on CPython 3.12.3 with an Intel Core i7-8550U.
+Run the file benchmarks from the root of a source checkout in a virtual
+environment. The benchmark requirements pin the versions used below.
 
-| Library | Open and parse (ms) | Save (ms) |
-|---------|--------------------:|----------:|
-| `picogeojson` `a1bf15f` (`orjson` 3.13.0) | 151 | 228 |
-| `geojson` 3.3.0 | 569 | 441 |
-| Python standard `json` | 131 | 516 |
+```sh
+python -m pip install -r benchmarks/requirements.txt
+python -m benchmarks
+```
 
-Each library used its default settings. All four outputs contained 1,261
-features.
+To measure just one workload or save individual timings for comparison
+between revisions, use the same command with options.
+
+```sh
+python -m benchmarks australia
+python -m benchmarks polar --library picogeojson --runs 5
+python -m benchmarks antimeridian --json > antimeridian.json
+```
+
+| Workload | Input | What the picogeojson writer does |
+|----------|-------|----------------------------------|
+| `australia` | 1,261 Australian coastline features, 146,501 positions | Writes ordinary MultiPolygons without splitting them |
+| `polar` | North and south caps and a band, 4,100 positions | Closes both caps along the poles and cuts a ring with a pole-winding hole into a band |
+| `antimeridian` | Two polygons with seven holes, 2,124 positions | Cuts three crossing holes into the exterior, preserves four interior holes and assembles 35 polygon parts |
+
+The [fixtures](benchmarks/fixtures.py) decompress and verify a bundled copy of
+the original 6,275,489-byte `australia/australia.geojson` coastline export and
+generate both synthetic files before timing.
+Each round opens and parses the same original input and saves the parsed
+object to a fresh temporary file. This keeps the clipping work in every
+write. Timings include opening and closing files. They exclude fixture setup,
+explicit garbage collection and output checks.
+
+The runner checks each warm-up output, rotates library order between rounds
+and verifies that each library produces identical bytes on every repetition.
+`--json` includes environment details, input and output SHA-256 hashes, medians
+and individual samples. Compare runs on the same machine with matching input
+hashes and dependency versions.
+
+### Reference timings
+
+Median wall times in milliseconds for `ead70ed` on CPython 3.12.3 with an
+Intel Core i7-8550U, pinned to one CPU using `taskset -c 2 python -m benchmarks --json`.
+Each library used its defaults for 12 measured rounds after one warm-up.
+The `json` and `geojson` columns measure file and encoding costs. Only
+picogeojson cuts the synthetic geometries and computes output bounds.
+
+| Workload | Operation | picogeojson (orjson 3.13.0) | Python json | geojson 3.3.0 |
+|----------|-----------|----------------------------:|------------:|--------------:|
+| Australia | Read | 157.92 | 133.76 | 578.05 |
+| Australia | Write | 173.52 | 530.98 | 515.78 |
+| Polar | Read | 4.20 | 1.81 | 13.99 |
+| Polar | Write | 149.65 | 13.42 | 12.73 |
+| Antimeridian | Read | 1.93 | 1.09 | 9.27 |
+| Antimeridian | Write | 285.24 | 7.78 | 7.47 |
