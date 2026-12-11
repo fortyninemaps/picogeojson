@@ -85,7 +85,18 @@ def check_output(workload: str, data: dict[str, Any], *, clipped: bool) -> None:
     expected = {"australia": 1261, "polar": 3, "antimeridian": 2}
     if data["type"] != "FeatureCollection" or len(features) != expected[workload]:
         raise ValueError(f"Invalid feature collection for {workload}")
-    if workload == "australia" or not clipped:
+    if not clipped and "bbox" in data:
+        raise ValueError(f"Unexpected bounding box in {workload}")
+    if workload == "australia":
+        return
+    if not clipped:
+        # Both synthetic inputs start with uncut polygons. The polar band
+        # keeps its hole, and the date-line polygons keep all seven holes.
+        ring_counts = [1, 1, 2] if workload == "polar" else [6, 3]
+        for feature, count in zip(features, ring_counts, strict=True):
+            geometry = feature["geometry"]
+            if geometry["type"] != "Polygon" or len(geometry["coordinates"]) != count:
+                raise ValueError(f"Expected uncut polygons in {workload}")
         return
 
     # Count the surviving holes. A crossing hole becomes part of the exterior.

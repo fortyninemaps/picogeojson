@@ -7,7 +7,8 @@
 
 *picogeojson* is a Python library for reading, writing, and working with
 GeoJSON. It emphasizes standard compliance ([RFC
-7946](https://tools.ietf.org/html/rfc7946)) and ergonomics.
+7946](https://tools.ietf.org/html/rfc7946)) and ergonomics. *picogeojson*
+implements antimeridian cutting and support for polar bounding boxes.
 
 Requires CPython 3.10 or later and uses [orjson](https://pypi.org/project/orjson/)
 to encode and decode GeoJSON.
@@ -56,15 +57,15 @@ coordinates (5 results in precision of 1 meter or better for longitude-latitude
 coordinates). The writer restores ring orientation after rounding and drops
 collapsed holes and polygon parts, including parts wholly consumed by holes.
 If all parts collapse, the result is an empty GeometryCollection without a
-`bbox`. Choose enough digits to retain narrow features.
+`bbox`.
 
 ### Longitude paths and polar regions
 
-When cutting geographic coordinates, picogeojson takes the **shorter longitude
-path** between consecutive positions. A difference greater than 180° crosses
-the date line. At exactly 180° the edge follows the direction given by the
-coordinates. Edges are straight in longitude and latitude, with linear
-interpolation of height where both endpoints supply one.
+When cutting geographic coordinates across the antimeridian, picogeojson takes
+the **shorter longitude path** between consecutive positions. A difference
+greater than 180° crosses the date line. At exactly 180° the edge follows the
+direction given by the coordinates. Edges are straight in longitude and
+latitude, with linear interpolation of height where both endpoints supply one.
 
 For example, these two lines have the same endpoints and take different routes.
 
@@ -76,17 +77,15 @@ picogeojson.todict(across_date_line)["type"]   # "MultiLineString"
 picogeojson.todict(through_greenwich)["type"]  # "LineString"
 ```
 
-Use intermediate vertices on **each** long edge of a wide polygon to specify
-its route. Alternatively, `antimeridian_cutting=False` keeps the supplied
-edges for that write. A subsequent reader may still interpret a long edge
-differently. This convention is how picogeojson infers a crossing when applying
-[RFC 7946 §3.1.9](https://www.rfc-editor.org/rfc/rfc7946.html#section-3.1.9).
+Full-width bands with vertical sides at both −180° and +180° and at least one
+continuous horizontal boundary retain their full longitude extent. Use
+intermediate vertices to disambiguate sloping edges spanning more than 180°.
 
-A full-width band is explicit when it has vertical sides on both −180° and
-+180° and at least one shore following a parallel all the way across. The
-other shore may vary in latitude. The writer subdivides long horizontal
-edges so the band survives a round trip. Add intermediate vertices to
-disambiguate a sloping edge spanning more than 180°.
+Use intermediate vertices on **each** long edge of a wide polygon to specify its
+route. Alternatively, `antimeridian_cutting=False` keeps the supplied edges for
+that write. A subsequent reader may still interpret a long edge differently.
+This convention is how picogeojson infers a crossing when applying [RFC 7946
+§3.1.9](https://www.rfc-editor.org/rfc/rfc7946.html#section-3.1.9).
 
 For a ring making one complete turn in longitude, the filled region lies on
 the left. An eastward exterior encloses the North Pole and a westward exterior
@@ -239,6 +238,7 @@ between revisions, use the same command with options.
 ```sh
 python -m benchmarks australia
 python -m benchmarks polar --library picogeojson --runs 5
+python -m benchmarks polar --library picogeojson-simple --runs 5
 python -m benchmarks antimeridian --json > antimeridian.json
 ```
 
@@ -252,29 +252,36 @@ The [fixtures](benchmarks/fixtures.py) decompress and verify a bundled copy of
 the original 6,275,489-byte `australia/australia.geojson` coastline export and
 generate both synthetic files before timing.
 Each round opens and parses the same original input and saves the parsed
-object to a fresh temporary file. This keeps the clipping work in every
-write. Timings include opening and closing files. They exclude fixture setup,
-explicit garbage collection and output checks.
+object to a fresh temporary file. The default picogeojson writer therefore
+cuts the synthetic geometries on every run. Timings include opening and
+closing files. They exclude fixture setup, explicit garbage collection and
+output checks.
 
-The runner checks each warm-up output, rotates library order between rounds
-and verifies that each library produces identical bytes on every repetition.
+The runner checks each warm-up output, rotates the order of configurations
+between rounds and verifies that each produces identical bytes on every repetition.
 `--json` includes environment details, input and output SHA-256 hashes, medians
 and individual samples. Compare runs on the same machine with matching input
 hashes and dependency versions.
 
 ### Reference timings
 
-Median wall times in milliseconds for `ead70ed` on CPython 3.12.3 with an
-Intel Core i7-8550U, pinned to one CPU using `taskset -c 2 python -m benchmarks --json`.
-Each library used its defaults for 12 measured rounds after one warm-up.
-The `json` and `geojson` columns measure file and encoding costs. Only
-picogeojson cuts the synthetic geometries and computes output bounds.
+Median wall times in milliseconds over 12 measured rounds after one warm-up
+per configuration. The run used the library at `a16f5aa`, CPython 3.12.3 and
+orjson 3.13.0 on an Intel Core i7-8550U, pinned to one CPU with
+`taskset -c 2 python -m benchmarks --json`.
 
-| Workload | Operation | picogeojson (orjson 3.13.0) | Python json | geojson 3.3.0 |
-|----------|-----------|----------------------------:|------------:|--------------:|
-| Australia | Read | 157.92 | 133.76 | 578.05 |
-| Australia | Write | 173.52 | 530.98 | 515.78 |
-| Polar | Read | 4.20 | 1.81 | 13.99 |
-| Polar | Write | 149.65 | 13.42 | 12.73 |
-| Antimeridian | Read | 1.93 | 1.09 | 9.27 |
-| Antimeridian | Write | 285.24 | 7.78 | 7.47 |
+**picogeojson** and **geojson** use the library defaults for reading and
+writing. However, `picogeojson` performs antimeridian cutting and polar bounds
+calculations that strongly affect the timings that emphasise polar and
+dateline-spanning geometries. **picogeojson simple** sets
+`antimeridian_cutting=False` and `write_bbox=False`, which bring the behaviour
+closer in line with `geojson`'s defaults.
+
+| Workload | Operation | picogeojson | picogeojson simple| geojson 3.3.0 |
+|----------|-----------|--------------------:|------------------:|--------------:|
+| Australia | Read | 162.45 | 166.66 | 553.86 |
+| Australia | Write | 184.62 | 118.10 | 455.13 |
+| Polar | Read | 4.23 | 4.21 | 14.91 |
+| Polar | Write | 148.53 | 2.75 | 13.95 |
+| Antimeridian | Read | 1.86 | 1.87 | 7.98 |
+| Antimeridian | Write | 256.61 | 1.47 | 7.18 |
