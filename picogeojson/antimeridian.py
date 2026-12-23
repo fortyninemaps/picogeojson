@@ -90,8 +90,10 @@ def antimeridian_cut(obj: FeatureCollection) -> FeatureCollection: ...
 def antimeridian_cut(obj: GeoJSONValue) -> GeoJSONValue:
     """ Split geometries wherever they cross the antimeridian.
 
-    Cutting requires CRS84 or the implicit GeoJSON default. A geometry with
-    an unsupported CRS raises ValueError.
+    Cutting requires a degree-based geographical CRS with an antimeridian at
+    -180/180 degrees. That means that the implicit GeoJSON default (None) as
+    well as a list of known geographical systems are accepted while other will
+    raise a ValueError.
 
     A split promotes a LineString to a MultiLineString or a Polygon to a
     MultiPolygon.
