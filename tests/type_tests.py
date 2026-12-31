@@ -272,6 +272,20 @@ class FuncTests(unittest.TestCase):
 
         self.assertEqual(gc.flatmap(to_points), expected)
 
+    def test_geometrycollection_flatmap_retains_mapped_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = pico.LineString([(-170, 0), (170, 0)])
+        tagged = pico.Point((0, 1), crs=pico.DEFAULTCRS)
+        mapped = pico.GeometryCollection([line, tagged], crs=projected)
+        gc = pico.GeometryCollection([pico.Point((0, 0))], crs=pico.DEFAULTCRS)
+
+        result = gc.flatmap(lambda _: mapped)
+        self.assertEqual(result.crs, gc.crs)
+        self.assertEqual(result.geometries[0].crs, projected)
+        self.assertIsNone(line.crs)
+        self.assertIs(result.geometries[1], tagged)
+        self.assertEqual(pico.todict(result)["geometries"][0]["type"], "LineString")
+
     def test_featurecollection_map(self):
         fc = pico.FeatureCollection([
             pico.Feature(pico.Polygon([[(0, 0), (1, 1), (0, 2), (0, 0)]]), {}),
@@ -314,6 +328,19 @@ class FuncTests(unittest.TestCase):
         actual = fc.flatmap(to_points)
         self.assertEqual(actual.crs, expected.crs)
         self.assertEqual(actual.features, expected.features)
+
+    def test_featurecollection_flatmap_retains_mapped_crs(self):
+        projected = {"type": "name", "properties": {"name": "EPSG:3857"}}
+        line = pico.LineString([(-170, 0), (170, 0)])
+        feature = pico.Feature(line, {}, id=0)
+        mapped = pico.FeatureCollection([feature], crs=projected)
+        fc = pico.FeatureCollection([pico.Feature(None, None)])
+
+        result = fc.flatmap(lambda _: mapped)
+        self.assertEqual(result.features[0].crs, projected)
+        self.assertIsNone(feature.crs)
+        self.assertIs(result.features[0].geometry, line)
+        self.assertEqual(pico.todict(result)["features"][0]["geometry"]["type"], "LineString")
 
 class AfterTests(unittest.TestCase):
 
