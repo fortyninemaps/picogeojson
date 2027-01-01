@@ -252,8 +252,11 @@ class GeometryCollection(After["Geometry"]):
 
     def flatmap(self, func: Callable[[Geometry], GeometryCollection]) -> GeometryCollection:
         """ Apply *func* to each member and concatenate the resulting geometries. """
-        geometries = [geometry for geom in self.geometries
-                               for geometry in func(geom).geometries]
+        geometries: list[Geometry] = []
+        for geom in self.geometries:
+            mapped = func(geom)
+            inherited = mapped.crs if mapped.crs != self.crs else None
+            geometries.extend(_with_inherited_crs(g, inherited) for g in mapped.geometries)
         return GeometryCollection(geometries, crs=self.crs)
 
 
@@ -323,8 +326,11 @@ class FeatureCollection(After["GeoJSONValue"]):
 
     def flatmap(self, func: Callable[[Feature], FeatureCollection]) -> FeatureCollection:
         """ Apply *func* to each member and concatenate the resulting features. """
-        features = [feature for feat in self.features
-                            for feature in func(feat).features]
+        features: list[Feature] = []
+        for feat in self.features:
+            mapped = func(feat)
+            inherited = mapped.crs if mapped.crs != self.crs else None
+            features.extend(_with_inherited_crs(f, inherited) for f in mapped.features)
         return FeatureCollection(features, crs=self.crs)
 
 
